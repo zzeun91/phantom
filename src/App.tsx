@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as api from "./api";
 import {
   APARTMENTS,
@@ -462,6 +462,92 @@ const initialForm = {
 };
 
 const PARKING_FLOORS = ["B1", "B2"];
+const VEHICLE_BACKUP_FORMAT = "phantom-vehicle-backup";
+
+function isVehicleBackupEntry(value: unknown): value is Vehicle {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const vehicle = value as Record<string, unknown>;
+  const stringFields = [
+    "id",
+    "apartmentName",
+    "ownerPhone",
+    "payerPhone",
+    "apartmentBuilding",
+    "parkingFloor",
+    "plate",
+    "model",
+    "color",
+    "businessRegistrationNumber",
+    "taxInvoiceEmail",
+    "startDate",
+    "note",
+    "createdAt",
+  ];
+  const optionalStringFields = ["billingGroupId", "payerVehicleId"];
+  const numberFields = [
+    "externalCost",
+    "interiorCost",
+    "discountCost",
+  ];
+  return (
+    stringFields.every((field) => typeof vehicle[field] === "string") &&
+    optionalStringFields.every(
+      (field) =>
+        vehicle[field] === null || typeof vehicle[field] === "string",
+    ) &&
+    numberFields.every(
+      (field) =>
+        typeof vehicle[field] === "number" &&
+        Number.isSafeInteger(vehicle[field]),
+    ) &&
+    typeof vehicle.isActive === "boolean" &&
+    typeof vehicle.vatApplicable === "boolean" &&
+    typeof vehicle.taxInvoiceRequired === "boolean" &&
+    Array.isArray(vehicle.payerNames) &&
+    vehicle.payerNames.every((name) => typeof name === "string") &&
+    Array.isArray(vehicle.weekdays) &&
+    vehicle.weekdays.every((day) => typeof day === "string") &&
+    (vehicle.vehicleSize === null ||
+      typeof vehicle.vehicleSize === "string") &&
+    (vehicle.paymentMethod === null ||
+      typeof vehicle.paymentMethod === "string") &&
+    (vehicle.billingTiming === null ||
+      typeof vehicle.billingTiming === "string") &&
+    (vehicle.interiorWashesPerPeriod === null ||
+      vehicle.interiorWashesPerPeriod === 1 ||
+      vehicle.interiorWashesPerPeriod === 2) &&
+    typeof vehicle.managementPeriod === "string" &&
+    typeof vehicle.washFrequency === "string" &&
+    typeof vehicle.service === "string"
+  );
+}
+
+function orderBackupVehicles(vehicles: Vehicle[]): Vehicle[] {
+  const vehiclesById = new Map(vehicles.map((vehicle) => [vehicle.id, vehicle]));
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const ordered: Vehicle[] = [];
+
+  function visit(vehicle: Vehicle) {
+    if (visited.has(vehicle.id)) return;
+    if (visiting.has(vehicle.id)) {
+      throw new Error("백업의 묶음 차량 연결이 순환되어 복원할 수 없습니다.");
+    }
+    visiting.add(vehicle.id);
+    const payerVehicle = vehicle.payerVehicleId
+      ? vehiclesById.get(vehicle.payerVehicleId)
+      : undefined;
+    if (payerVehicle) visit(payerVehicle);
+    visiting.delete(vehicle.id);
+    visited.add(vehicle.id);
+    ordered.push(vehicle);
+  }
+
+  vehicles.forEach(visit);
+  return ordered;
+}
 
 export default function Home() {
   const [activeView, setActiveView] = useState<
@@ -476,6 +562,9 @@ export default function Home() {
   const [deletingVehicleId, setDeletingVehicleId] = useState<string | null>(
     null,
   );
+  const [isImportingVehicleBackup, setIsImportingVehicleBackup] =
+    useState(false);
+  const vehicleBackupInputRef = useRef<HTMLInputElement>(null);
   const [registrationError, setRegistrationError] = useState("");
   const [registrationValidationError, setRegistrationValidationError] =
     useState("");
@@ -613,6 +702,117 @@ export default function Home() {
       setNotice(errorMessage(error, "공유 데이터를 불러오지 못했습니다."));
     } finally {
       setIsLoading(false);
+    }
+  }
+
+  function exportVehicleBackup() {
+    if (
+      !window.confirm(
+        "백업 파일에는 차량번호, 연락처, 결제 정보가 포함됩니다. 안전한 위치에 보관하시겠습니까?",
+      )
+    ) {
+      return;
+    }
+    const backup = {
+      format: VEHICLE_BACKUP_FORMAT,
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      vehicles,
+    };
+    const blob = new Blob([JSON.stringify(backup, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `phantom-vehicles-${localDateString(new Date())}.json`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    setNotice(`${vehicles.length}대 차량 정보를 백업 파일로 저장했습니다.`);
+    setNoticeType("success");
+  }
+
+  async function importVehicleBackup(file: File | null) {
+    if (!file) return;
+    let appliedCount = 0;
+    setIsImportingVehicleBackup(true);
+    setNotice("");
+    try {
+      if (file.size > 10 * 1024 * 1024) {
+        throw new Error("백업 파일은 10MB 이하만 업로드할 수 있습니다.");
+      }
+      const parsed: unknown = JSON.parse(await file.text());
+      if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        Array.isArray(parsed)
+      ) {
+        throw new Error("차량 백업 파일 형식이 올바르지 않습니다.");
+      }
+      const backup = parsed as Record<string, unknown>;
+      if (
+        backup.format !== VEHICLE_BACKUP_FORMAT ||
+        backup.version !== 1 ||
+        !Array.isArray(backup.vehicles) ||
+        backup.vehicles.length === 0 ||
+        backup.vehicles.length > 1000 ||
+        !backup.vehicles.every(isVehicleBackupEntry)
+      ) {
+        throw new Error(
+          "지원하는 Phantom 차량 백업 파일이 아니거나 차량 정보가 없습니다.",
+        );
+      }
+      const backupVehicles = backup.vehicles;
+      const uniqueIds = new Set(backupVehicles.map((vehicle) => vehicle.id));
+      if (uniqueIds.size !== backupVehicles.length) {
+        throw new Error("백업 파일에 중복된 차량 ID가 있습니다.");
+      }
+      const orderedVehicles = orderBackupVehicles(backupVehicles);
+      const existingIds = new Set(vehicles.map((vehicle) => vehicle.id));
+      const updateCount = backupVehicles.filter((vehicle) =>
+        existingIds.has(vehicle.id),
+      ).length;
+      const createCount = backupVehicles.length - updateCount;
+      if (
+        !window.confirm(
+          `백업의 차량 ${backupVehicles.length}대를 병합합니다.\n새 차량 ${createCount}대 추가, 같은 ID 차량 ${updateCount}대 갱신. 백업에 없는 차량은 유지됩니다. 계속할까요?`,
+        )
+      ) {
+        return;
+      }
+
+      for (const [index, vehicle] of orderedVehicles.entries()) {
+        setNotice(`차량 백업 적용 중 (${index + 1}/${orderedVehicles.length})`);
+        setNoticeType("success");
+        if (existingIds.has(vehicle.id)) {
+          await api.updateVehicle(vehicle.id, vehicle);
+          appliedCount += 1;
+        } else {
+          await api.createVehicle(vehicle);
+          existingIds.add(vehicle.id);
+          appliedCount += 1;
+          if (!vehicle.isActive) {
+            await api.setVehicleActive(vehicle.id, false);
+          }
+        }
+      }
+      await refreshData();
+      setNotice(
+        `차량 백업을 적용했습니다. ${createCount}대 추가, ${updateCount}대 갱신했습니다.`,
+      );
+      setNoticeType("success");
+    } catch (error) {
+      if (appliedCount > 0) {
+        await refreshData();
+      }
+      setNotice(
+        appliedCount > 0
+          ? `${appliedCount}대 적용 후 중단되었습니다. ${errorMessage(error, "차량 백업을 적용하지 못했습니다.")}`
+          : errorMessage(error, "차량 백업을 적용하지 못했습니다."),
+      );
+      setNoticeType("error");
+    } finally {
+      setIsImportingVehicleBackup(false);
     }
   }
 
@@ -1443,8 +1643,43 @@ export default function Home() {
                   인증 없는 공유 DB · 테스트 데이터만 입력
                 </div>
               )}
+              {!isCreatingVehicle && (
+                <div className="vehicle-backup-actions">
+                  <button
+                    className="vehicle-backup-button"
+                    disabled={isImportingVehicleBackup || vehicles.length === 0}
+                    onClick={exportVehicleBackup}
+                    type="button"
+                  >
+                    백업 내보내기
+                  </button>
+                  <button
+                    className="vehicle-backup-button"
+                    disabled={isImportingVehicleBackup}
+                    onClick={() => vehicleBackupInputRef.current?.click()}
+                    type="button"
+                  >
+                    {isImportingVehicleBackup ? "백업 적용 중..." : "백업 가져오기"}
+                  </button>
+                  <input
+                    accept="application/json,.json"
+                    aria-label="차량 백업 파일 선택"
+                    className="vehicle-backup-file-input"
+                    onChange={(event) => {
+                      const input = event.currentTarget;
+                      const file = input.files?.[0] ?? null;
+                      void importVehicleBackup(file).finally(() => {
+                        input.value = "";
+                      });
+                    }}
+                    ref={vehicleBackupInputRef}
+                    type="file"
+                  />
+                </div>
+              )}
               <button
                 className="submit-button"
+                disabled={isImportingVehicleBackup}
                 onClick={() => {
                   if (isCreatingVehicle) {
                     returnToVehicleList();

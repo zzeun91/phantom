@@ -452,6 +452,38 @@ button {
   white-space: nowrap;
 }
 
+.vehicle-backup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.vehicle-backup-button {
+  min-height: 38px;
+  padding: 0 11px;
+  border: 1px solid #dce7e4;
+  border-radius: 7px;
+  background: white;
+  color: #54716a;
+  font-size: 10px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.vehicle-backup-button:hover:not(:disabled) {
+  border-color: #bcded2;
+  background: #f4faf7;
+}
+
+.vehicle-backup-button:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+
+.vehicle-backup-file-input {
+  display: none;
+}
+
 .secure-dot {
   width: 6px;
   height: 6px;
