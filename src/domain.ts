@@ -1,0 +1,357 @@
+export const MANAGEMENT_PERIODS = [
+  { value: "fourWeeks", label: "4주 단위", description: "28일 기준" },
+  { value: "monthly", label: "월 단위", description: "달력 기준" },
+  { value: "eightWeeks", label: "8주 단위", description: "56일 기준" },
+  { value: "twoMonths", label: "2개월 단위", description: "달력 기준" },
+] as const;
+
+export const WASH_FREQUENCIES = [
+  { value: "weekly", label: "매주", description: "주 1회" },
+  { value: "biweekly", label: "격주", description: "2주 1회" },
+  { value: "monthly", label: "1회", description: "매월 1회" },
+] as const;
+
+export const PAYMENT_METHODS = [
+  { value: "transfer", label: "송금" },
+  { value: "card", label: "카드" },
+  { value: "cash", label: "현금" },
+] as const;
+
+export const BILLING_TIMINGS = [
+  { value: "prepaid", label: "선불" },
+  { value: "postpaid", label: "후불" },
+  { value: "automatic_debit", label: "자동이체" },
+] as const;
+
+export const VEHICLE_SIZES = [
+  { value: "regular", label: "일반" },
+  { value: "mid_large", label: "중대형" },
+  { value: "extra_large", label: "초대형" },
+  { value: "extra_extra_large", label: "초초대형" },
+] as const;
+
+export const APARTMENTS = [
+  { value: "구월동 롯데", firstBuilding: 2103, lastBuilding: 2411 },
+  { value: "구월동 힐스테이트", firstBuilding: 1101, lastBuilding: 1511 },
+  { value: "송도 그린워크 1차", firstBuilding: 1601, lastBuilding: 1606 },
+  { value: "송도 그린워크 2차", firstBuilding: 1101, lastBuilding: 1106 },
+  { value: "송도 그린워크 3차", firstBuilding: 1801, lastBuilding: 1806 },
+] as const;
+
+export type ManagementPeriod = (typeof MANAGEMENT_PERIODS)[number]["value"];
+export type WashFrequency = (typeof WASH_FREQUENCIES)[number]["value"];
+export type PaymentMethod = (typeof PAYMENT_METHODS)[number]["value"];
+export type BillingTiming = (typeof BILLING_TIMINGS)[number]["value"];
+export type VehicleSize = (typeof VEHICLE_SIZES)[number]["value"];
+export type InteriorWashesPerPeriod = 1 | 2;
+export type Service = "standard" | "interior" | "inside-out" | "premium";
+
+export function isVehicleSize(value: unknown): value is VehicleSize {
+  return VEHICLE_SIZES.some((size) => size.value === value);
+}
+
+export function isInteriorWashesPerPeriod(
+  value: unknown,
+): value is InteriorWashesPerPeriod {
+  return value === 1 || value === 2;
+}
+
+export function isPaymentMethod(value: unknown): value is PaymentMethod {
+  return PAYMENT_METHODS.some((method) => method.value === value);
+}
+
+export function isBillingTiming(value: unknown): value is BillingTiming {
+  return BILLING_TIMINGS.some((timing) => timing.value === value);
+}
+
+export function normalizePhoneNumber(value: string): string {
+  return value.replace(/\D/g, "");
+}
+
+export function formatPhoneNumber(value: string): string {
+  const digits = normalizePhoneNumber(value).slice(0, 11);
+  if (digits === "010") return "010-";
+  if (digits.length <= 3) return digits;
+  if (digits.length <= 7) return `${digits.slice(0, 3)}-${digits.slice(3)}`;
+  return `${digits.slice(0, 3)}-${digits.slice(3, 7)}-${digits.slice(7)}`;
+}
+
+export function formatBusinessRegistrationNumber(value: string): string {
+  const digits = normalizePhoneNumber(value).slice(0, 10);
+  if (digits.length <= 3) return digits;
+  if (digits.length <= 5) return `${digits.slice(0, 3)}-${digits.slice(3)}`;
+  return `${digits.slice(0, 3)}-${digits.slice(3, 5)}-${digits.slice(5)}`;
+}
+
+export function isMobilePhoneNumber(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    (/^010\d{8}$/.test(value) || /^010-\d{4}-\d{4}$/.test(value))
+  );
+}
+
+export function isService(value: unknown): value is Service {
+  return (
+    value === "standard" ||
+    value === "interior" ||
+    value === "inside-out" ||
+    value === "premium"
+  );
+}
+
+export type Vehicle = {
+  id: string;
+  isActive: boolean;
+  billingGroupId: string | null;
+  payerVehicleId: string | null;
+  apartmentName: string;
+  ownerPhone: string;
+  payerPhone: string;
+  payerNames: string[];
+  apartmentBuilding: string;
+  parkingFloor: string;
+  plate: string;
+  model: string;
+  vehicleSize: VehicleSize | null;
+  color: string;
+  externalCost: number;
+  interiorCost: number;
+  discountCost: number;
+  vatApplicable: boolean;
+  paymentMethod: PaymentMethod | null;
+  billingTiming: BillingTiming | null;
+  taxInvoiceRequired: boolean;
+  businessRegistrationNumber: string;
+  taxInvoiceEmail: string;
+  managementPeriod: ManagementPeriod;
+  washFrequency: WashFrequency;
+  weekdays: string[];
+  startDate: string;
+  service: Service;
+  interiorWashesPerPeriod: InteriorWashesPerPeriod | null;
+  note: string;
+  createdAt: string;
+};
+
+export type Employee = {
+  id: string;
+  name: string;
+  assignedApartments: string[];
+  payPerVehicle: number | null;
+  createdAt: string;
+};
+
+export type WashLog = {
+  id: string;
+  employeeId: string;
+  apartmentName: string;
+  date: string;
+  count: number;
+};
+
+export type VehicleWashRecord = {
+  vehicleId: string;
+  date: string;
+  completedAt: string;
+};
+
+export type VehiclePostponementStatus =
+  | "postponed-tomorrow"
+  | "postponed-next-week"
+  | "postponed-other";
+
+export type VehicleWashStatus =
+  | "scheduled"
+  | "completed"
+  | VehiclePostponementStatus;
+
+export function isVehicleWashStatus(
+  value: unknown,
+): value is VehicleWashStatus {
+  return (
+    value === "scheduled" ||
+    value === "completed" ||
+    value === "postponed-tomorrow" ||
+    value === "postponed-next-week" ||
+    value === "postponed-other"
+  );
+}
+
+export type VehiclePostponementRecord = {
+  vehicleId: string;
+  date: string;
+  status: VehiclePostponementStatus;
+  memo: string;
+  updatedAt: string;
+};
+
+export type VehicleWashStatusResult = {
+  vehicleId: string;
+  date: string;
+  status: VehicleWashStatus;
+  memo: string;
+  updatedAt: string;
+};
+
+export type PayrollPayment = {
+  employeeId: string;
+  month: string;
+  paidAt: string;
+};
+
+const WEEKDAY_NAMES = ["일", "월", "화", "수", "목", "금", "토"];
+const DAY_MILLISECONDS = 24 * 60 * 60 * 1000;
+
+export function adjustMonthlyWashDate(dateKey: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return dateKey;
+  const date = new Date(`${dateKey}T00:00:00.000Z`);
+  if (
+    !Number.isFinite(date.getTime()) ||
+    date.toISOString().slice(0, 10) !== dateKey
+  ) {
+    return dateKey;
+  }
+  if (date.getUTCDay() === 5) date.setUTCDate(date.getUTCDate() - 1);
+  if (date.getUTCDay() === 6) date.setUTCDate(date.getUTCDate() - 2);
+  return date.toISOString().slice(0, 10);
+}
+
+export function isVehicleScheduledOnDate(
+  vehicle: Vehicle,
+  dateKey: string,
+): boolean {
+  if (!vehicle.isActive) return false;
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+    return false;
+  }
+
+  const date = new Date(`${dateKey}T00:00:00.000Z`);
+  const startDate = new Date(`${vehicle.startDate}T00:00:00.000Z`);
+  if (
+    !Number.isFinite(date.getTime()) ||
+    date.toISOString().slice(0, 10) !== dateKey ||
+    !Number.isFinite(startDate.getTime()) ||
+    startDate.toISOString().slice(0, 10) !== vehicle.startDate
+  ) {
+    return false;
+  }
+
+  if (vehicle.washFrequency === "monthly") {
+    const firstOccurrence = adjustMonthlyWashDate(vehicle.startDate);
+    if (dateKey < firstOccurrence) return false;
+    if (dateKey === firstOccurrence) return true;
+
+    for (const monthOffset of [0, 1]) {
+      const year = date.getUTCFullYear();
+      const month = date.getUTCMonth() + monthOffset;
+      const lastDayOfMonth = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+      const day = Math.min(startDate.getUTCDate(), lastDayOfMonth);
+      const nominalDate = new Date(Date.UTC(year, month, day))
+        .toISOString()
+        .slice(0, 10);
+      if (adjustMonthlyWashDate(nominalDate) === dateKey) return true;
+    }
+    return false;
+  }
+
+  if (dateKey < vehicle.startDate) return false;
+  if (dateKey === vehicle.startDate) return true;
+
+  if (!vehicle.weekdays.includes(WEEKDAY_NAMES[date.getUTCDay()])) {
+    return false;
+  }
+  if (vehicle.washFrequency === "weekly") return true;
+
+  const startWeek = Math.floor(
+    (startDate.getTime() - ((startDate.getUTCDay() + 6) % 7) * DAY_MILLISECONDS) /
+      (7 * DAY_MILLISECONDS),
+  );
+  const targetWeek = Math.floor(
+    (date.getTime() - ((date.getUTCDay() + 6) % 7) * DAY_MILLISECONDS) /
+      (7 * DAY_MILLISECONDS),
+  );
+  return (targetWeek - startWeek) % 2 === 0;
+}
+
+function getManagementPeriodBounds(
+  vehicle: Vehicle,
+  dateKey: string,
+): { start: number; end: number } | null {
+  const date = new Date(`${dateKey}T00:00:00.000Z`);
+  if (
+    vehicle.managementPeriod === "monthly" ||
+    vehicle.managementPeriod === "twoMonths"
+  ) {
+    const monthCount = vehicle.managementPeriod === "twoMonths" ? 2 : 1;
+    const month =
+      vehicle.managementPeriod === "twoMonths"
+        ? Math.floor(date.getUTCMonth() / 2) * 2
+        : date.getUTCMonth();
+    const start = Date.UTC(date.getUTCFullYear(), month, 1);
+    return {
+      start,
+      end: Date.UTC(date.getUTCFullYear(), month + monthCount, 1),
+    };
+  }
+
+  const firstWashDate =
+    vehicle.washFrequency === "monthly"
+      ? adjustMonthlyWashDate(vehicle.startDate)
+      : vehicle.startDate;
+  const startDate = new Date(`${firstWashDate}T00:00:00.000Z`);
+  const elapsedDays = Math.floor(
+    (date.getTime() - startDate.getTime()) / DAY_MILLISECONDS,
+  );
+  if (elapsedDays < 0) return null;
+
+  const periodDays = vehicle.managementPeriod === "fourWeeks" ? 28 : 56;
+  const periodIndex = Math.floor(elapsedDays / periodDays);
+  const start = startDate.getTime() + periodIndex * periodDays * DAY_MILLISECONDS;
+  return { start, end: start + periodDays * DAY_MILLISECONDS };
+}
+
+export function isInteriorWashScheduledOnDate(
+  vehicle: Vehicle,
+  dateKey: string,
+): boolean {
+  if (
+    vehicle.service !== "inside-out" ||
+    !isInteriorWashesPerPeriod(vehicle.interiorWashesPerPeriod) ||
+    !isVehicleScheduledOnDate(vehicle, dateKey)
+  ) {
+    return false;
+  }
+
+  const period = getManagementPeriodBounds(vehicle, dateKey);
+  if (!period) return false;
+
+  const scheduledDates: string[] = [];
+  for (
+    let timestamp = period.start;
+    timestamp < period.end;
+    timestamp += DAY_MILLISECONDS
+  ) {
+    const scheduledDate = new Date(timestamp).toISOString().slice(0, 10);
+    if (isVehicleScheduledOnDate(vehicle, scheduledDate)) {
+      scheduledDates.push(scheduledDate);
+    }
+  }
+
+  const visitIndex = scheduledDates.indexOf(dateKey);
+  if (visitIndex < 0) return false;
+  if (vehicle.interiorWashesPerPeriod === 1 || scheduledDates.length === 1) {
+    return visitIndex === 0;
+  }
+
+  return visitIndex === 0 || visitIndex === Math.floor(scheduledDates.length / 2);
+}
+
+export type AppState = {
+  vehicles: Vehicle[];
+  employees: Employee[];
+  logs: WashLog[];
+  vehicleWashRecords: VehicleWashRecord[];
+  vehiclePostponements: VehiclePostponementRecord[];
+  payments: PayrollPayment[];
+};
