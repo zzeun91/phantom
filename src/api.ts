@@ -3,8 +3,14 @@ import type {
   Employee,
   PayrollPayment,
   Vehicle,
+  VehicleScheduleHorizon,
+  VehicleWashReschedule,
   VehicleWashStatus,
   VehicleWashStatusResult,
+  VehicleWashMemo,
+  VehicleWashServiceOverride,
+  VehicleWashAddition,
+  VehicleWashCancellation,
   VehicleWashRecord,
   WashLog,
 } from "./domain";
@@ -130,11 +136,88 @@ export function setVehicleWashStatus(
   vehicleId: string,
   date: string,
   status: VehicleWashStatus,
-  memo = "",
+  memo?: string,
 ): Promise<VehicleWashStatusResult> {
   return request("/api/vehicle-wash-status", {
     method: "PUT",
-    body: jsonBody({ vehicleId, date, status, memo }),
+    body: jsonBody({
+      vehicleId,
+      date,
+      status,
+      ...(memo === undefined ? {} : { memo }),
+    }),
+  });
+}
+
+export function setVehicleWashMemo(
+  vehicleId: string,
+  date: string,
+  memo: string,
+): Promise<VehicleWashMemo> {
+  return request("/api/vehicle-wash-memos", {
+    method: "PUT",
+    body: jsonBody({ vehicleId, date, memo }),
+  });
+}
+
+export function setVehicleWashServiceOverride(
+  vehicleId: string,
+  date: string,
+  service: VehicleWashServiceOverride["service"],
+): Promise<VehicleWashServiceOverride> {
+  return request("/api/vehicle-wash-service-overrides", {
+    method: "PUT",
+    body: jsonBody({ vehicleId, date, service }),
+  });
+}
+
+export function setVehicleWashReschedule(
+  vehicleId: string,
+  scheduledDate: string,
+  rescheduledDate: string,
+): Promise<VehicleWashReschedule> {
+  return request("/api/vehicle-wash-reschedules", {
+    method: "PUT",
+    body: jsonBody({ vehicleId, scheduledDate, rescheduledDate }),
+  });
+}
+
+export function cancelVehicleWashSchedule(
+  vehicleId: string,
+  scheduledDate: string,
+): Promise<VehicleWashCancellation> {
+  return request("/api/vehicle-wash-schedule-cancellations", {
+    method: "POST",
+    body: jsonBody({ vehicleId, scheduledDate }),
+  });
+}
+
+export function addVehicleWashSchedule(
+  vehicleId: string,
+  date: string,
+): Promise<VehicleWashAddition> {
+  return request("/api/vehicle-wash-schedule-additions", {
+    method: "POST",
+    body: jsonBody({ vehicleId, date }),
+  });
+}
+
+export function extendVehicleSchedulePeriod(
+  vehicleId: string,
+): Promise<VehicleScheduleHorizon> {
+  return request("/api/vehicle-schedule-horizons/extend", {
+    method: "POST",
+    body: jsonBody({ vehicleId }),
+  });
+}
+
+export function setVehicleScheduleHorizon(
+  vehicleId: string,
+  throughDate: string,
+): Promise<VehicleScheduleHorizon> {
+  return request("/api/vehicle-schedule-horizons", {
+    method: "PUT",
+    body: jsonBody({ vehicleId, throughDate }),
   });
 }
 

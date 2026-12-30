@@ -10,6 +10,7 @@ import {
   adjustMonthlyWashDate,
   formatBusinessRegistrationNumber,
   formatPhoneNumber,
+  getVehicleWashServiceOnDate,
   isBillingTiming,
   isInteriorWashesPerPeriod,
   isMobilePhoneNumber,
@@ -17,7 +18,6 @@ import {
   isService,
   isVehicleWashStatus,
   isVehicleSize,
-  isInteriorWashScheduledOnDate,
   isVehicleScheduledOnDate,
   normalizePhoneNumber,
 } from "./domain";
@@ -31,8 +31,14 @@ import type {
   Service,
   Vehicle,
   VehiclePostponementRecord,
+  VehicleScheduleHorizon,
   VehicleSize,
   VehicleWashRecord,
+  VehicleWashAddition,
+  VehicleWashMemo,
+  VehicleWashServiceOverride,
+  VehicleWashCancellation,
+  VehicleWashReschedule,
   VehicleWashStatus,
   VehicleWashStatusResult,
   WashFrequency,
@@ -50,6 +56,20 @@ const WEEKDAYS = [
   { short: "일", full: "일요일" },
 ];
 
+const SERVICE_FILTER_OPTIONS: Service[] = [
+  "standard",
+  "interior",
+  "inside-out",
+  "premium",
+];
+
+const GUWOL_APARTMENT_NAMES: string[] = APARTMENTS.filter((apartment) =>
+  apartment.value.startsWith("구월동"),
+).map((apartment) => apartment.value);
+const SONGDO_APARTMENT_NAMES: string[] = APARTMENTS.filter((apartment) =>
+  apartment.value.startsWith("송도 그린워크"),
+).map((apartment) => apartment.value);
+
 function errorMessage(error: unknown, fallback: string) {
   return error instanceof Error ? error.message : fallback;
 }
@@ -59,6 +79,25 @@ function localDateString(date: Date) {
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
+}
+
+function shiftDateByMonths(dateKey: string, months: number) {
+  const date = new Date(`${dateKey}T00:00:00.000Z`);
+  const day = date.getUTCDate();
+  date.setUTCDate(1);
+  date.setUTCMonth(date.getUTCMonth() + months);
+  const lastDayOfMonth = new Date(
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0),
+  ).getUTCDate();
+  date.setUTCDate(Math.min(day, lastDayOfMonth));
+  return date.toISOString().slice(0, 10);
+}
+
+function defaultScheduleDateRange(dateKey: string) {
+  return {
+    startDate: shiftDateByMonths(dateKey, -1),
+    endDate: shiftDateByMonths(dateKey, 3),
+  };
 }
 
 function currentMonthString(date: Date) {
@@ -84,6 +123,7 @@ type IconName =
   | "grid"
   | "calendar"
   | "car"
+  | "archive"
   | "users"
   | "credit"
   | "plus"
@@ -149,6 +189,12 @@ function Icon({
           <path d="M3 14h18v4a1 1 0 0 1-1 1h-1.5a1 1 0 0 1-1-1v-1H6.5v1a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1zM6 14h12" />
           <circle cx="6" cy="15.5" r=".5" fill="currentColor" />
           <circle cx="18" cy="15.5" r=".5" fill="currentColor" />
+        </svg>
+      );
+    case "archive":
+      return (
+        <svg {...common}>
+          <path d="M4 4h16v5H4zM6 9v11h12V9M9 13h6" />
         </svg>
       );
     case "users":
@@ -233,6 +279,10 @@ function formatDate(date: string) {
   }).format(new Date(`${date}T00:00:00`));
 }
 
+function formatScheduleDate(date: string) {
+  return formatDate(date).replace(/ ([월화수목금토일])$/, " ($1)");
+}
+
 function managementPeriodLabel(period: ManagementPeriod | "") {
   return (
     MANAGEMENT_PERIODS.find((item) => item.value === period)?.label ??
@@ -259,16 +309,18 @@ function apartmentLabel(apartmentName: string) {
   return range ? `${apartmentName} (${range})` : apartmentName;
 }
 
-function serviceLabel(service: Service) {
+function serviceLabel(service: Service | "simple") {
   switch (service) {
+    case "simple":
+      return "간편";
     case "interior":
-      return "내부 세차";
+      return "내부만";
     case "inside-out":
-      return "내부 + 외부 세차";
+      return "외부+내부";
     case "premium":
-      return "프리미엄 세차";
+      return "프리미엄";
     default:
-      return "외부 세차";
+      return "외부";
   }
 }
 
@@ -464,11 +516,33 @@ const initialForm = {
 const PARKING_FLOORS = ["B1", "B2"];
 const VEHICLE_BACKUP_FORMAT = "phantom-vehicle-backup";
 
-function isVehicleBackupEntry(value: unknown): value is Vehicle {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+function isBackupDate(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
     return false;
   }
-  const vehicle = value as Record<string, unknown>;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return (
+    Number.isFinite(date.getTime()) &&
+    date.toISOString().slice(0, 10) === value
+  );
+}
+
+function vehicleWashStatusLabel(status: VehicleWashStatus): string {
+  if (status === "completed") return "세차 완료";
+  if (status === "postponed") return "일정 연기";
+  if (status === "postponed_completed") return "연기 완료";
+  return "세차 예정";
+}
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isVehicleBackupEntry(value: unknown): value is Vehicle {
+  if (!isObjectRecord(value)) {
+    return false;
+  }
+  const vehicle = value;
   const stringFields = [
     "id",
     "apartmentName",
@@ -493,6 +567,8 @@ function isVehicleBackupEntry(value: unknown): value is Vehicle {
   ];
   return (
     stringFields.every((field) => typeof vehicle[field] === "string") &&
+    typeof vehicle.id === "string" &&
+    vehicle.id.length > 0 &&
     optionalStringFields.every(
       (field) =>
         vehicle[field] === null || typeof vehicle[field] === "string",
@@ -524,6 +600,126 @@ function isVehicleBackupEntry(value: unknown): value is Vehicle {
   );
 }
 
+function isVehicleWashRecordBackupEntry(
+  value: unknown,
+): value is VehicleWashRecord {
+  return (
+    isObjectRecord(value) &&
+    typeof value.vehicleId === "string" &&
+    value.vehicleId.length > 0 &&
+    isBackupDate(value.date) &&
+    typeof value.completedAt === "string"
+  );
+}
+
+function isVehiclePostponementBackupEntry(
+  value: unknown,
+): value is VehiclePostponementRecord {
+  return (
+    isObjectRecord(value) &&
+    typeof value.vehicleId === "string" &&
+    value.vehicleId.length > 0 &&
+    isBackupDate(value.date) &&
+    (value.status === "postponed" ||
+      value.status === "postponed_completed") &&
+    typeof value.updatedAt === "string"
+  );
+}
+
+function isVehicleWashMemoBackupEntry(
+  value: unknown,
+): value is VehicleWashMemo {
+  return (
+    isObjectRecord(value) &&
+    typeof value.vehicleId === "string" &&
+    value.vehicleId.length > 0 &&
+    isBackupDate(value.date) &&
+    typeof value.memo === "string" &&
+    value.memo.length <= 5000 &&
+    typeof value.updatedAt === "string"
+  );
+}
+
+function isVehicleWashRescheduleBackupEntry(
+  value: unknown,
+): value is VehicleWashReschedule {
+  return (
+    isObjectRecord(value) &&
+    typeof value.vehicleId === "string" &&
+    value.vehicleId.length > 0 &&
+    isBackupDate(value.scheduledDate) &&
+    isBackupDate(value.rescheduledDate) &&
+    value.scheduledDate !== value.rescheduledDate &&
+    typeof value.updatedAt === "string"
+  );
+}
+
+function isVehicleWashCancellationBackupEntry(
+  value: unknown,
+): value is VehicleWashCancellation {
+  return (
+    isObjectRecord(value) &&
+    typeof value.vehicleId === "string" &&
+    value.vehicleId.length > 0 &&
+    isBackupDate(value.scheduledDate) &&
+    typeof value.canceledAt === "string"
+  );
+}
+
+function isVehicleWashAdditionBackupEntry(
+  value: unknown,
+): value is VehicleWashAddition {
+  return (
+    isObjectRecord(value) &&
+    typeof value.vehicleId === "string" &&
+    value.vehicleId.length > 0 &&
+    isBackupDate(value.date) &&
+    typeof value.createdAt === "string"
+  );
+}
+
+function isVehicleWashServiceOverrideBackupEntry(
+  value: unknown,
+): value is VehicleWashServiceOverride {
+  return (
+    isObjectRecord(value) &&
+    typeof value.vehicleId === "string" &&
+    value.vehicleId.length > 0 &&
+    isBackupDate(value.date) &&
+    (value.service === "standard" ||
+      value.service === "interior" ||
+      value.service === "inside-out" ||
+      value.service === "simple") &&
+    typeof value.updatedAt === "string"
+  );
+}
+
+function isVehicleScheduleHorizonBackupEntry(
+  value: unknown,
+): value is VehicleScheduleHorizon {
+  return (
+    isObjectRecord(value) &&
+    typeof value.vehicleId === "string" &&
+    value.vehicleId.length > 0 &&
+    isBackupDate(value.throughDate) &&
+    typeof value.updatedAt === "string"
+  );
+}
+
+function isArrayOf<T>(
+  value: unknown,
+  isEntry: (entry: unknown) => entry is T,
+): value is T[] {
+  return Array.isArray(value) && value.every(isEntry);
+}
+
+function hasDuplicateBackupEntries<T>(
+  entries: T[],
+  keyFor: (entry: T) => string,
+): boolean {
+  return new Set(entries.map(keyFor)).size !== entries.length;
+}
+
 function orderBackupVehicles(vehicles: Vehicle[]): Vehicle[] {
   const vehiclesById = new Map(vehicles.map((vehicle) => [vehicle.id, vehicle]));
   const visiting = new Set<string>();
@@ -551,8 +747,8 @@ function orderBackupVehicles(vehicles: Vehicle[]): Vehicle[] {
 
 export default function Home() {
   const [activeView, setActiveView] = useState<
-    "schedule" | "vehicles" | "payroll"
-  >("vehicles");
+    "schedule" | "vehicles" | "payroll" | "backup"
+  >("schedule");
   const [isCreatingVehicle, setIsCreatingVehicle] = useState(false);
   const [editingVehicleId, setEditingVehicleId] = useState<string | null>(null);
   const [form, setForm] = useState(initialForm);
@@ -562,9 +758,12 @@ export default function Home() {
   const [deletingVehicleId, setDeletingVehicleId] = useState<string | null>(
     null,
   );
-  const [isImportingVehicleBackup, setIsImportingVehicleBackup] =
-    useState(false);
-  const vehicleBackupInputRef = useRef<HTMLInputElement>(null);
+  const [isImportingBackup, setIsImportingBackup] = useState(false);
+  const [backupNotice, setBackupNotice] = useState("");
+  const [backupNoticeType, setBackupNoticeType] = useState<
+    "success" | "error"
+  >("success");
+  const backupInputRef = useRef<HTMLInputElement>(null);
   const [registrationError, setRegistrationError] = useState("");
   const [registrationValidationError, setRegistrationValidationError] =
     useState("");
@@ -573,6 +772,16 @@ export default function Home() {
     ApartmentName[]
   >(APARTMENTS.map((apartment) => apartment.value));
   const [vehicleSearch, setVehicleSearch] = useState("");
+  const [vehiclePaymentMethodFilter, setVehiclePaymentMethodFilter] =
+    useState("");
+  const [vehicleBillingTimingFilter, setVehicleBillingTimingFilter] =
+    useState("");
+  const [vehicleManagementPeriodFilter, setVehicleManagementPeriodFilter] =
+    useState("");
+  const [vehicleWashFrequencyFilter, setVehicleWashFrequencyFilter] =
+    useState("");
+  const [vehicleServiceFilter, setVehicleServiceFilter] = useState("");
+  const [vehicleStatusFilter, setVehicleStatusFilter] = useState("");
   const [payerVehicleSearch, setPayerVehicleSearch] = useState("");
   const [dismissedVehicleSearchFallback, setDismissedVehicleSearchFallback] =
     useState("");
@@ -583,6 +792,23 @@ export default function Home() {
   >([]);
   const [vehiclePostponements, setVehiclePostponements] = useState<
     VehiclePostponementRecord[]
+  >([]);
+  const [vehicleWashMemos, setVehicleWashMemos] = useState<VehicleWashMemo[]>(
+    [],
+  );
+  const [vehicleWashReschedules, setVehicleWashReschedules] = useState<
+    VehicleWashReschedule[]
+  >([]);
+  const [vehicleWashCancellations, setVehicleWashCancellations] = useState<
+    VehicleWashCancellation[]
+  >([]);
+  const [vehicleWashAdditions, setVehicleWashAdditions] = useState<
+    VehicleWashAddition[]
+  >([]);
+  const [vehicleWashServiceOverrides, setVehicleWashServiceOverrides] =
+    useState<VehicleWashServiceOverride[]>([]);
+  const [vehicleScheduleHorizons, setVehicleScheduleHorizons] = useState<
+    VehicleScheduleHorizon[]
   >([]);
   const [payments, setPayments] = useState<PayrollPayment[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -619,10 +845,40 @@ export default function Home() {
     selectedVehicleApartments.some(
       (apartmentName) => apartmentName === vehicle.apartmentName,
     );
+  const hasVehicleConditionFilters = Boolean(
+    selectedVehicleApartments.length !== APARTMENTS.length ||
+      vehiclePaymentMethodFilter ||
+      vehicleBillingTimingFilter ||
+      vehicleManagementPeriodFilter ||
+      vehicleWashFrequencyFilter ||
+      vehicleServiceFilter ||
+      vehicleStatusFilter,
+  );
+  const matchesVehicleConditions = (vehicle: Vehicle) => {
+    const payerVehicle = vehicle.payerVehicleId
+      ? vehicles.find((item) => item.id === vehicle.payerVehicleId)
+      : vehicle;
+    return (
+      (!vehiclePaymentMethodFilter ||
+        payerVehicle?.paymentMethod === vehiclePaymentMethodFilter) &&
+      (!vehicleBillingTimingFilter ||
+        payerVehicle?.billingTiming === vehicleBillingTimingFilter) &&
+      (!vehicleManagementPeriodFilter ||
+        vehicle.managementPeriod === vehicleManagementPeriodFilter) &&
+      (!vehicleWashFrequencyFilter ||
+        vehicle.washFrequency === vehicleWashFrequencyFilter) &&
+      (!vehicleServiceFilter || vehicle.service === vehicleServiceFilter) &&
+      (!vehicleStatusFilter ||
+        (vehicleStatusFilter === "active"
+          ? vehicle.isActive
+          : !vehicle.isActive))
+    );
+  };
   const directSearchMatches = vehicleSearchTerm
     ? vehicles.filter(
         (vehicle) =>
           matchesSelectedApartment(vehicle) &&
+          matchesVehicleConditions(vehicle) &&
           matchesVehicleSearch(vehicle),
       )
     : [];
@@ -637,6 +893,7 @@ export default function Home() {
       ),
   );
   const filteredVehicles = vehicles.filter((vehicle) => {
+    if (!matchesVehicleConditions(vehicle)) return false;
     if (!vehicleSearchTerm) return matchesSelectedApartment(vehicle);
     return (
       directMatchIds.has(vehicle.id) ||
@@ -695,6 +952,12 @@ export default function Home() {
       setLogs(state.logs);
       setVehicleWashRecords(state.vehicleWashRecords);
       setVehiclePostponements(state.vehiclePostponements);
+      setVehicleWashMemos(state.vehicleWashMemos);
+      setVehicleWashReschedules(state.vehicleWashReschedules);
+      setVehicleWashCancellations(state.vehicleWashCancellations);
+      setVehicleWashAdditions(state.vehicleWashAdditions);
+      setVehicleWashServiceOverrides(state.vehicleWashServiceOverrides);
+      setVehicleScheduleHorizons(state.vehicleScheduleHorizons);
       setPayments(state.payments);
       setNotice("");
     } catch (error) {
@@ -705,19 +968,27 @@ export default function Home() {
     }
   }
 
-  function exportVehicleBackup() {
+  function exportWorkspaceBackup() {
     if (
       !window.confirm(
-        "백업 파일에는 차량번호, 연락처, 결제 정보가 포함됩니다. 안전한 위치에 보관하시겠습니까?",
+        "백업에는 차량번호, 연락처, 결제 정보와 세차 일정 기록이 포함됩니다. 안전한 위치에 보관하시겠습니까?",
       )
     ) {
       return;
     }
     const backup = {
       format: VEHICLE_BACKUP_FORMAT,
-      version: 1,
+      version: 5,
       exportedAt: new Date().toISOString(),
       vehicles,
+      vehicleWashRecords,
+      vehiclePostponements,
+      vehicleWashMemos,
+      vehicleWashReschedules,
+      vehicleWashCancellations,
+      vehicleWashAdditions,
+      vehicleWashServiceOverrides,
+      vehicleScheduleHorizons,
     };
     const blob = new Blob([JSON.stringify(backup, null, 2)], {
       type: "application/json",
@@ -725,47 +996,193 @@ export default function Home() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `phantom-vehicles-${localDateString(new Date())}.json`;
+    link.download = `phantom-backup-${localDateString(new Date())}.json`;
     link.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 0);
-    setNotice(`${vehicles.length}대 차량 정보를 백업 파일로 저장했습니다.`);
-    setNoticeType("success");
+    const scheduleEntryCount =
+      vehicleWashRecords.length +
+      vehiclePostponements.length +
+      vehicleWashMemos.length +
+      vehicleWashReschedules.length +
+      vehicleWashCancellations.length +
+      vehicleWashAdditions.length +
+      vehicleWashServiceOverrides.length +
+      vehicleScheduleHorizons.length;
+    setBackupNotice(
+      `차량 ${vehicles.length}대와 세차 일정 정보 ${scheduleEntryCount}건을 백업했습니다.`,
+    );
+    setBackupNoticeType("success");
   }
 
-  async function importVehicleBackup(file: File | null) {
+  async function importWorkspaceBackup(file: File | null) {
     if (!file) return;
     let appliedCount = 0;
-    setIsImportingVehicleBackup(true);
-    setNotice("");
+    let progressCount = 0;
+    setIsImportingBackup(true);
+    setBackupNotice("");
     try {
-      if (file.size > 10 * 1024 * 1024) {
-        throw new Error("백업 파일은 10MB 이하만 업로드할 수 있습니다.");
+      if (file.size > 50 * 1024 * 1024) {
+        throw new Error("백업 파일은 50MB 이하만 업로드할 수 있습니다.");
       }
       const parsed: unknown = JSON.parse(await file.text());
-      if (
-        typeof parsed !== "object" ||
-        parsed === null ||
-        Array.isArray(parsed)
-      ) {
-        throw new Error("차량 백업 파일 형식이 올바르지 않습니다.");
+      if (!isObjectRecord(parsed)) {
+        throw new Error("백업 파일 형식이 올바르지 않습니다.");
       }
-      const backup = parsed as Record<string, unknown>;
+      const backup = parsed;
       if (
         backup.format !== VEHICLE_BACKUP_FORMAT ||
-        backup.version !== 1 ||
-        !Array.isArray(backup.vehicles) ||
+        (backup.version !== 1 &&
+          backup.version !== 2 &&
+          backup.version !== 3 &&
+          backup.version !== 4 &&
+          backup.version !== 5) ||
+        !isArrayOf(backup.vehicles, isVehicleBackupEntry) ||
         backup.vehicles.length === 0 ||
-        backup.vehicles.length > 1000 ||
-        !backup.vehicles.every(isVehicleBackupEntry)
+        backup.vehicles.length > 1000
       ) {
         throw new Error(
-          "지원하는 Phantom 차량 백업 파일이 아니거나 차량 정보가 없습니다.",
+          "지원하는 Phantom 백업 파일이 아니거나 차량 정보가 없습니다.",
         );
       }
       const backupVehicles = backup.vehicles;
+      let backupWashRecords: VehicleWashRecord[] = [];
+      let backupPostponements: VehiclePostponementRecord[] = [];
+      let backupMemos: VehicleWashMemo[] = [];
+      let backupReschedules: VehicleWashReschedule[] = [];
+      let backupCancellations: VehicleWashCancellation[] = [];
+      let backupAdditions: VehicleWashAddition[] = [];
+      let backupServiceOverrides: VehicleWashServiceOverride[] = [];
+      let backupHorizons: VehicleScheduleHorizon[] = [];
+      if (
+        backup.version === 2 ||
+        backup.version === 3 ||
+        backup.version === 4 ||
+        backup.version === 5
+      ) {
+        if (
+          !isArrayOf(backup.vehicleWashRecords, isVehicleWashRecordBackupEntry) ||
+          !isArrayOf(
+            backup.vehiclePostponements,
+            isVehiclePostponementBackupEntry,
+          ) ||
+          !isArrayOf(backup.vehicleWashMemos, isVehicleWashMemoBackupEntry) ||
+          !isArrayOf(
+            backup.vehicleWashReschedules,
+            isVehicleWashRescheduleBackupEntry,
+          ) ||
+          !isArrayOf(
+            backup.vehicleScheduleHorizons,
+            isVehicleScheduleHorizonBackupEntry,
+          )
+        ) {
+          throw new Error("백업의 세차 일정 정보 형식이 올바르지 않습니다.");
+        }
+        backupWashRecords = backup.vehicleWashRecords;
+        backupPostponements = backup.vehiclePostponements;
+        backupMemos = backup.vehicleWashMemos;
+        backupReschedules = backup.vehicleWashReschedules;
+        backupHorizons = backup.vehicleScheduleHorizons;
+        if (
+          backup.version === 3 ||
+          backup.version === 4 ||
+          backup.version === 5
+        ) {
+          const cancellationEntries = backup.vehicleWashCancellations;
+          if (
+            !isArrayOf(
+              cancellationEntries,
+              isVehicleWashCancellationBackupEntry,
+            )
+          ) {
+            throw new Error("백업의 일정 삭제 정보 형식이 올바르지 않습니다.");
+          }
+          backupCancellations = cancellationEntries;
+        }
+        if (backup.version === 4 || backup.version === 5) {
+          const additionEntries = backup.vehicleWashAdditions;
+          if (!isArrayOf(additionEntries, isVehicleWashAdditionBackupEntry)) {
+            throw new Error("백업의 일정 추가 정보 형식이 올바르지 않습니다.");
+          }
+          backupAdditions = additionEntries;
+        }
+        if (backup.version === 5) {
+          const serviceOverrideEntries = backup.vehicleWashServiceOverrides;
+          if (
+            !isArrayOf(
+              serviceOverrideEntries,
+              isVehicleWashServiceOverrideBackupEntry,
+            )
+          ) {
+            throw new Error("백업의 날짜별 세차 종류 정보 형식이 올바르지 않습니다.");
+          }
+          backupServiceOverrides = serviceOverrideEntries;
+        }
+      }
       const uniqueIds = new Set(backupVehicles.map((vehicle) => vehicle.id));
       if (uniqueIds.size !== backupVehicles.length) {
         throw new Error("백업 파일에 중복된 차량 ID가 있습니다.");
+      }
+      const backupVehicleIds = new Set(uniqueIds);
+      const statusKeys = [
+        ...backupWashRecords.map((record) => `${record.vehicleId}:${record.date}`),
+        ...backupPostponements.map(
+          (record) => `${record.vehicleId}:${record.date}`,
+        ),
+      ];
+      if (
+        statusKeys.some((key) => {
+          const [vehicleId, date] = key.split(":");
+          return !backupVehicleIds.has(vehicleId) || !isBackupDate(date);
+        }) ||
+        new Set(statusKeys).size !== statusKeys.length ||
+        backupMemos.some((memo) => !backupVehicleIds.has(memo.vehicleId)) ||
+        hasDuplicateBackupEntries(
+          backupMemos,
+          (memo) => `${memo.vehicleId}:${memo.date}`,
+        ) ||
+        backupReschedules.some(
+          (reschedule) => !backupVehicleIds.has(reschedule.vehicleId),
+        ) ||
+        hasDuplicateBackupEntries(
+          backupReschedules,
+          (reschedule) =>
+            `${reschedule.vehicleId}:${reschedule.scheduledDate}`,
+        ) ||
+        backupCancellations.some(
+          (cancellation) => !backupVehicleIds.has(cancellation.vehicleId),
+        ) ||
+        hasDuplicateBackupEntries(
+          backupCancellations,
+          (cancellation) =>
+            `${cancellation.vehicleId}:${cancellation.scheduledDate}`,
+        ) ||
+        backupAdditions.some(
+          (addition) => !backupVehicleIds.has(addition.vehicleId),
+        ) ||
+        hasDuplicateBackupEntries(
+          backupAdditions,
+          (addition) => `${addition.vehicleId}:${addition.date}`,
+        ) ||
+        backupAdditions.some((addition) =>
+          backupCancellations.some(
+            (cancellation) =>
+              cancellation.vehicleId === addition.vehicleId &&
+              cancellation.scheduledDate === addition.date,
+          ),
+        ) ||
+        backupServiceOverrides.some(
+          (override) => !backupVehicleIds.has(override.vehicleId),
+        ) ||
+        hasDuplicateBackupEntries(
+          backupServiceOverrides,
+          (override) => `${override.vehicleId}:${override.date}`,
+        ) ||
+        backupHorizons.some(
+          (horizon) => !backupVehicleIds.has(horizon.vehicleId),
+        ) ||
+        hasDuplicateBackupEntries(backupHorizons, (horizon) => horizon.vehicleId)
+      ) {
+        throw new Error("백업의 세차 일정이 차량 정보와 일치하지 않습니다.");
       }
       const orderedVehicles = orderBackupVehicles(backupVehicles);
       const existingIds = new Set(vehicles.map((vehicle) => vehicle.id));
@@ -773,46 +1190,192 @@ export default function Home() {
         existingIds.has(vehicle.id),
       ).length;
       const createCount = backupVehicles.length - updateCount;
+      const scheduleEntryCount =
+        backupWashRecords.length +
+        backupPostponements.length +
+        backupMemos.length +
+        backupReschedules.length +
+        backupCancellations.length +
+        backupAdditions.length +
+        backupServiceOverrides.length +
+        backupHorizons.length;
+      const actionCount =
+        orderedVehicles.length +
+        orderedVehicles.filter(
+          (vehicle) => !existingIds.has(vehicle.id) && !vehicle.isActive,
+        ).length +
+        scheduleEntryCount;
       if (
         !window.confirm(
-          `백업의 차량 ${backupVehicles.length}대를 병합합니다.\n새 차량 ${createCount}대 추가, 같은 ID 차량 ${updateCount}대 갱신. 백업에 없는 차량은 유지됩니다. 계속할까요?`,
+          `백업의 차량 ${backupVehicles.length}대와 세차 일정 정보 ${scheduleEntryCount}건을 병합합니다.\n새 차량 ${createCount}대 추가, 같은 ID 차량 ${updateCount}대 갱신. 백업에 없는 차량과 일정 정보는 유지됩니다. 계속할까요?`,
         )
       ) {
         return;
       }
 
+      async function applyBackupAction(
+        label: string,
+        action: () => Promise<unknown>,
+      ) {
+        setBackupNotice(`${label} (${progressCount + 1}/${actionCount})`);
+        setBackupNoticeType("success");
+        await action();
+        progressCount += 1;
+        appliedCount += 1;
+      }
+
       for (const [index, vehicle] of orderedVehicles.entries()) {
-        setNotice(`차량 백업 적용 중 (${index + 1}/${orderedVehicles.length})`);
-        setNoticeType("success");
         if (existingIds.has(vehicle.id)) {
-          await api.updateVehicle(vehicle.id, vehicle);
-          appliedCount += 1;
+          await applyBackupAction(
+            `차량 정보 갱신 중 (${index + 1}/${orderedVehicles.length})`,
+            () => api.updateVehicle(vehicle.id, vehicle),
+          );
         } else {
-          await api.createVehicle(vehicle);
+          await applyBackupAction(
+            `차량 정보 추가 중 (${index + 1}/${orderedVehicles.length})`,
+            () => api.createVehicle(vehicle),
+          );
           existingIds.add(vehicle.id);
-          appliedCount += 1;
           if (!vehicle.isActive) {
-            await api.setVehicleActive(vehicle.id, false);
+            await applyBackupAction(
+              "차량 상태 복원 중",
+              () => api.setVehicleActive(vehicle.id, false),
+            );
           }
         }
       }
-      await refreshData();
-      setNotice(
-        `차량 백업을 적용했습니다. ${createCount}대 추가, ${updateCount}대 갱신했습니다.`,
+
+      const restoredState = await api.loadAppState();
+      const currentHorizons = new Map(
+        restoredState.vehicleScheduleHorizons.map((horizon) => [
+          horizon.vehicleId,
+          horizon,
+        ]),
       );
-      setNoticeType("success");
+      for (const horizon of backupHorizons) {
+        const currentHorizon = currentHorizons.get(horizon.vehicleId);
+        if (!currentHorizon) {
+          throw new Error("차량의 관리 주기 범위를 찾을 수 없습니다.");
+        }
+        if (currentHorizon.throughDate >= horizon.throughDate) continue;
+        await applyBackupAction("관리 주기 일정 복원 중", () =>
+          api.setVehicleScheduleHorizon(
+            horizon.vehicleId,
+            horizon.throughDate,
+          ),
+        );
+      }
+
+      for (const [index, addition] of backupAdditions.entries()) {
+        if (
+          restoredState.vehicleWashAdditions.some(
+            (item) =>
+              item.vehicleId === addition.vehicleId &&
+              item.date === addition.date,
+          )
+        ) {
+          continue;
+        }
+        await applyBackupAction(
+          `추가 일정 복원 중 (${index + 1}/${backupAdditions.length})`,
+          () => api.addVehicleWashSchedule(addition.vehicleId, addition.date),
+        );
+      }
+
+      for (const [index, reschedule] of backupReschedules.entries()) {
+        const currentReschedule = restoredState.vehicleWashReschedules.find(
+          (item) =>
+            item.vehicleId === reschedule.vehicleId &&
+            item.scheduledDate === reschedule.scheduledDate,
+        );
+        if (
+          currentReschedule?.rescheduledDate === reschedule.rescheduledDate
+        ) {
+          continue;
+        }
+        await applyBackupAction(
+          `변경 일정 복원 중 (${index + 1}/${backupReschedules.length})`,
+          () =>
+            api.setVehicleWashReschedule(
+              reschedule.vehicleId,
+              reschedule.scheduledDate,
+              reschedule.rescheduledDate,
+            ),
+        );
+      }
+      for (const [index, record] of backupWashRecords.entries()) {
+        await applyBackupAction(
+          `완료 기록 복원 중 (${index + 1}/${backupWashRecords.length})`,
+          () =>
+            api.setVehicleWashStatus(
+              record.vehicleId,
+              record.date,
+              "completed",
+            ),
+        );
+      }
+      for (const [index, record] of backupPostponements.entries()) {
+        await applyBackupAction(
+          `연기 상태 복원 중 (${index + 1}/${backupPostponements.length})`,
+          () =>
+            api.setVehicleWashStatus(
+              record.vehicleId,
+              record.date,
+              record.status,
+            ),
+        );
+      }
+      for (const [index, memo] of backupMemos.entries()) {
+        await applyBackupAction(
+          `세차 메모 복원 중 (${index + 1}/${backupMemos.length})`,
+          () =>
+            api.setVehicleWashMemo(memo.vehicleId, memo.date, memo.memo),
+        );
+      }
+      for (const [index, cancellation] of backupCancellations.entries()) {
+        await applyBackupAction(
+          `삭제 일정 복원 중 (${index + 1}/${backupCancellations.length})`,
+          () =>
+            api.cancelVehicleWashSchedule(
+              cancellation.vehicleId,
+              cancellation.scheduledDate,
+            ),
+        );
+      }
+      for (const [index, override] of backupServiceOverrides.entries()) {
+        const currentOverride = restoredState.vehicleWashServiceOverrides.find(
+          (item) =>
+            item.vehicleId === override.vehicleId && item.date === override.date,
+        );
+        if (currentOverride?.service === override.service) continue;
+        await applyBackupAction(
+          `날짜별 세차 종류 복원 중 (${index + 1}/${backupServiceOverrides.length})`,
+          () =>
+            api.setVehicleWashServiceOverride(
+              override.vehicleId,
+              override.date,
+              override.service,
+            ),
+        );
+      }
+
+      await refreshData();
+      setBackupNotice(
+        `백업을 적용했습니다. 차량 ${createCount}대 추가, ${updateCount}대 갱신, 세차 일정 정보 ${scheduleEntryCount}건 병합했습니다.`,
+      );
+      setBackupNoticeType("success");
     } catch (error) {
       if (appliedCount > 0) {
         await refreshData();
       }
-      setNotice(
+      setBackupNotice(
         appliedCount > 0
-          ? `${appliedCount}대 적용 후 중단되었습니다. ${errorMessage(error, "차량 백업을 적용하지 못했습니다.")}`
-          : errorMessage(error, "차량 백업을 적용하지 못했습니다."),
+          ? `${appliedCount}개 항목 적용 후 중단되었습니다. ${errorMessage(error, "백업을 적용하지 못했습니다.")}`
+          : errorMessage(error, "백업을 적용하지 못했습니다."),
       );
-      setNoticeType("error");
+      setBackupNoticeType("error");
     } finally {
-      setIsImportingVehicleBackup(false);
+      setIsImportingBackup(false);
     }
   }
 
@@ -993,6 +1556,12 @@ export default function Home() {
     setRegistrationValidationError("");
     setNotice("");
     setIsCreatingVehicle(true);
+  }
+
+  function openVehicleEditor(vehicle: Vehicle) {
+    setActiveView("vehicles");
+    setMobileMenuOpen(false);
+    beginVehicleEdit(vehicle);
   }
 
   async function handleDeleteVehicle(vehicle: Vehicle) {
@@ -1417,11 +1986,97 @@ export default function Home() {
     return saved;
   }
 
+  async function handleCancelVehicleWashSchedule(
+    vehicleId: string,
+    scheduledDate: string,
+  ): Promise<VehicleWashCancellation> {
+    const currentDate =
+      vehicleWashReschedules.find(
+        (item) =>
+          item.vehicleId === vehicleId &&
+          item.scheduledDate === scheduledDate,
+      )?.rescheduledDate ?? scheduledDate;
+    const saved = await api.cancelVehicleWashSchedule(
+      vehicleId,
+      scheduledDate,
+    );
+    setVehicleWashCancellations((current) => [
+      saved,
+      ...current.filter(
+        (item) =>
+          item.vehicleId !== vehicleId ||
+          item.scheduledDate !== scheduledDate,
+      ),
+    ]);
+    setVehicleWashReschedules((current) =>
+      current.filter(
+        (item) =>
+          item.vehicleId !== vehicleId ||
+          item.scheduledDate !== scheduledDate,
+      ),
+    );
+    setVehicleWashRecords((current) =>
+      current.filter(
+        (item) =>
+          item.vehicleId !== vehicleId ||
+          (item.date !== scheduledDate && item.date !== currentDate),
+      ),
+    );
+    setVehicleWashAdditions((current) =>
+      current.filter(
+        (item) =>
+          item.vehicleId !== vehicleId ||
+          item.date !== scheduledDate,
+      ),
+    );
+    setVehiclePostponements((current) =>
+      current.filter(
+        (item) =>
+          item.vehicleId !== vehicleId ||
+          (item.date !== scheduledDate && item.date !== currentDate),
+      ),
+    );
+    setVehicleWashMemos((current) =>
+      current.filter(
+        (item) =>
+          item.vehicleId !== vehicleId ||
+          (item.date !== scheduledDate && item.date !== currentDate),
+      ),
+    );
+    setVehicleWashServiceOverrides((current) =>
+      current.filter(
+        (item) =>
+          item.vehicleId !== vehicleId ||
+          (item.date !== scheduledDate && item.date !== currentDate),
+      ),
+    );
+    return saved;
+  }
+
+  async function handleSetVehicleWashServiceOverride(
+    vehicleId: string,
+    date: string,
+    service: VehicleWashServiceOverride["service"],
+  ): Promise<VehicleWashServiceOverride> {
+    const saved = await api.setVehicleWashServiceOverride(
+      vehicleId,
+      date,
+      service,
+    );
+    setVehicleWashServiceOverrides((current) => [
+      saved,
+      ...current.filter(
+        (item) => item.vehicleId !== vehicleId || item.date !== date,
+      ),
+    ]);
+    return saved;
+  }
+
   async function handleSetVehicleWashStatus(
     vehicleId: string,
     date: string,
     status: VehicleWashStatus,
-    memo: string,
+    memo?: string,
   ): Promise<VehicleWashStatusResult> {
     const saved = await api.setVehicleWashStatus(
       vehicleId,
@@ -1448,21 +2103,200 @@ export default function Home() {
       const remaining = current.filter(
         (item) => item.vehicleId !== vehicleId || item.date !== date,
       );
-      return saved.status === "postponed-tomorrow" ||
-        saved.status === "postponed-next-week" ||
-        saved.status === "postponed-other"
+      return saved.status === "postponed" ||
+        saved.status === "postponed_completed"
         ? [
             {
               vehicleId: saved.vehicleId,
               date: saved.date,
               status: saved.status,
-              memo: saved.memo,
               updatedAt: saved.updatedAt,
             },
             ...remaining,
           ]
         : remaining;
     });
+    if (status === "postponed" && memo !== undefined) {
+        const normalizedMemo = memo.trim();
+        setVehicleWashMemos((current) => {
+          const remaining = current.filter(
+            (item) => item.vehicleId !== vehicleId || item.date !== date,
+          );
+          return normalizedMemo
+            ? [
+                {
+                  vehicleId,
+                  date,
+                  memo: normalizedMemo,
+                  updatedAt: saved.updatedAt,
+                },
+                ...remaining,
+              ]
+            : remaining;
+        });
+    }
+    return saved;
+  }
+
+  async function handleSetVehicleWashReschedule(
+    vehicleId: string,
+    scheduledDate: string,
+    rescheduledDate: string,
+  ): Promise<VehicleWashReschedule> {
+    const previousDate =
+      vehicleWashReschedules.find(
+        (item) =>
+          item.vehicleId === vehicleId &&
+          item.scheduledDate === scheduledDate,
+      )?.rescheduledDate ?? scheduledDate;
+    const saved = await api.setVehicleWashReschedule(
+      vehicleId,
+      scheduledDate,
+      rescheduledDate,
+    );
+    const sourceDates = new Set([scheduledDate, previousDate]);
+    setVehicleWashReschedules((current) => {
+      const remaining = current.filter(
+        (item) =>
+          item.vehicleId !== vehicleId ||
+          item.scheduledDate !== scheduledDate,
+      );
+      return saved.scheduledDate === saved.rescheduledDate
+        ? remaining
+        : [saved, ...remaining];
+    });
+    setVehicleWashRecords((current) => {
+      const completedRecord = current.find(
+        (item) =>
+        item.vehicleId === vehicleId && sourceDates.has(item.date),
+      );
+      const remaining = current.filter(
+        (item) =>
+        item.vehicleId !== vehicleId || !sourceDates.has(item.date),
+      );
+      return completedRecord
+        ? [{ ...completedRecord, date: saved.rescheduledDate }, ...remaining]
+        : remaining;
+    });
+    setVehiclePostponements((current) => {
+      const completedPostponement = current.find(
+        (item) =>
+        item.vehicleId === vehicleId &&
+        sourceDates.has(item.date) &&
+        item.status === "postponed_completed",
+      );
+      const remaining = current.filter(
+        (item) =>
+        item.vehicleId !== vehicleId || !sourceDates.has(item.date),
+      );
+      return completedPostponement
+        ? [
+          {
+            ...completedPostponement,
+            date: saved.rescheduledDate,
+            updatedAt: saved.updatedAt,
+          },
+          ...remaining,
+        ]
+        : remaining;
+    });
+    const memoSourceDates = new Set(
+      [scheduledDate, previousDate].filter(
+        (date) => date !== rescheduledDate,
+      ),
+    );
+    setVehicleWashMemos((current) => {
+      const sourceMemos = current.filter(
+        (item) =>
+          item.vehicleId === vehicleId && memoSourceDates.has(item.date),
+      );
+      if (sourceMemos.length === 0) return current;
+      const movedMemo: VehicleWashMemo = {
+        ...sourceMemos[0],
+        date: rescheduledDate,
+        memo: [...new Set(sourceMemos.map((item) => item.memo))]
+          .join("\n")
+          .trim(),
+        updatedAt: saved.updatedAt,
+      };
+      return [
+        movedMemo,
+        ...current.filter(
+          (item) =>
+            item.vehicleId !== vehicleId || !memoSourceDates.has(item.date),
+        ),
+      ];
+    });
+    const serviceOverrideSourceDates = new Set(
+      [scheduledDate, previousDate].filter(
+        (date) => date !== rescheduledDate,
+      ),
+    );
+    setVehicleWashServiceOverrides((current) => {
+      const sourceOverrideDates = new Set(serviceOverrideSourceDates);
+      const currentOverride =
+        current.find(
+          (item) =>
+            item.vehicleId === vehicleId &&
+            sourceOverrideDates.has(item.date) &&
+            item.date === previousDate,
+        ) ??
+        current.find(
+          (item) =>
+            item.vehicleId === vehicleId &&
+            item.date === scheduledDate &&
+            sourceOverrideDates.has(item.date),
+        );
+      const remaining = current.filter(
+        (item) =>
+          item.vehicleId !== vehicleId ||
+          !serviceOverrideSourceDates.has(item.date),
+      );
+      return currentOverride
+        ? [
+            {
+              ...currentOverride,
+              date: rescheduledDate,
+              updatedAt: saved.updatedAt,
+            },
+            ...remaining,
+          ]
+        : remaining;
+    });
+    return saved;
+  }
+
+  async function handleAddVehicleWashSchedule(
+    vehicleId: string,
+    date: string,
+  ): Promise<VehicleWashAddition> {
+    const saved = await api.addVehicleWashSchedule(vehicleId, date);
+    setVehicleWashAdditions((current) => [
+      saved,
+      ...current.filter(
+        (item) =>
+          item.vehicleId !== vehicleId ||
+          item.date !== date,
+      ),
+    ]);
+    setVehicleWashCancellations((current) =>
+      current.filter(
+        (item) =>
+          item.vehicleId !== vehicleId ||
+          item.scheduledDate !== date,
+      ),
+    );
+    return saved;
+  }
+
+  async function handleExtendVehicleSchedulePeriod(
+    vehicleId: string,
+  ): Promise<VehicleScheduleHorizon> {
+    const saved = await api.extendVehicleSchedulePeriod(vehicleId);
+    setVehicleScheduleHorizons((current) => [
+      ...current.filter((item) => item.vehicleId !== vehicleId),
+      saved,
+    ]);
     return saved;
   }
 
@@ -1495,6 +2329,7 @@ export default function Home() {
       view: "schedule" as const,
     },
     { label: "차량 관리", icon: "car" as const, view: "vehicles" as const },
+    { label: "백업", icon: "archive" as const, view: "backup" as const },
     { label: "직원 급여", icon: "users" as const, view: "payroll" as const },
     { label: "정산 관리", icon: "credit" as const },
   ];
@@ -1574,7 +2409,9 @@ export default function Home() {
                 ? "차량 관리"
                 : activeView === "schedule"
                   ? "세차 일정"
-                  : "직원 관리"}
+                  : activeView === "backup"
+                    ? "백업"
+                    : "직원 관리"}
             </span>
             <Icon name="chevron" size={15} />
             <strong>
@@ -1586,7 +2423,9 @@ export default function Home() {
                   : "등록 차량"
                 : activeView === "schedule"
                   ? "날짜별 차량"
-                  : "세차 건수 및 급여"}
+                  : activeView === "backup"
+                    ? "차량 및 세차 일정 데이터"
+                    : "세차 건수 및 급여"}
             </strong>
           </div>
           <div className="topbar-actions">
@@ -1633,7 +2472,7 @@ export default function Home() {
                   ? editingVehicle
                     ? "차량 정보와 정기 세차 일정을 수정해 보세요."
                     : "차량 정보와 정기 세차 일정을 등록해 보세요."
-                  : "등록된 차량을 조회하고 정기 세차 정보를 확인하세요."}
+                  : "등록된 차량을 조회하고 차량 정보를 관리하세요."}
               </p>
             </div>
             <div className="vehicle-heading-actions">
@@ -1643,43 +2482,8 @@ export default function Home() {
                   인증 없는 공유 DB · 테스트 데이터만 입력
                 </div>
               )}
-              {!isCreatingVehicle && (
-                <div className="vehicle-backup-actions">
-                  <button
-                    className="vehicle-backup-button"
-                    disabled={isImportingVehicleBackup || vehicles.length === 0}
-                    onClick={exportVehicleBackup}
-                    type="button"
-                  >
-                    백업 내보내기
-                  </button>
-                  <button
-                    className="vehicle-backup-button"
-                    disabled={isImportingVehicleBackup}
-                    onClick={() => vehicleBackupInputRef.current?.click()}
-                    type="button"
-                  >
-                    {isImportingVehicleBackup ? "백업 적용 중..." : "백업 가져오기"}
-                  </button>
-                  <input
-                    accept="application/json,.json"
-                    aria-label="차량 백업 파일 선택"
-                    className="vehicle-backup-file-input"
-                    onChange={(event) => {
-                      const input = event.currentTarget;
-                      const file = input.files?.[0] ?? null;
-                      void importVehicleBackup(file).finally(() => {
-                        input.value = "";
-                      });
-                    }}
-                    ref={vehicleBackupInputRef}
-                    type="file"
-                  />
-                </div>
-              )}
               <button
                 className="submit-button"
-                disabled={isImportingVehicleBackup}
                 onClick={() => {
                   if (isCreatingVehicle) {
                     returnToVehicleList();
@@ -1710,22 +2514,46 @@ export default function Home() {
             </div>
           )}
 
-          {isCreatingVehicle && <div className="content-grid">
+          {isCreatingVehicle && (
+            <>
+              {editingVehicle && (
+                <VehicleEditSchedulePanel
+                  vehicle={editingVehicle}
+                  isActive={form.isActive}
+                  vehicleScheduleHorizon={vehicleScheduleHorizons.find(
+                    (horizon) => horizon.vehicleId === editingVehicle.id,
+                  )}
+                  vehicleWashRecords={vehicleWashRecords}
+                  vehiclePostponements={vehiclePostponements}
+                  vehicleWashMemos={vehicleWashMemos}
+                  vehicleWashReschedules={vehicleWashReschedules}
+                  vehicleWashCancellations={vehicleWashCancellations}
+                  vehicleWashAdditions={vehicleWashAdditions}
+                  vehicleWashServiceOverrides={vehicleWashServiceOverrides}
+                  onVehicleScheduleCancel={handleCancelVehicleWashSchedule}
+                  onVehicleWashReschedule={handleSetVehicleWashReschedule}
+                  onVehicleWashServiceOverrideChange={
+                    handleSetVehicleWashServiceOverride
+                  }
+                  onVehicleScheduleAdd={handleAddVehicleWashSchedule}
+                  onVehicleSchedulePeriodExtend={
+                    handleExtendVehicleSchedulePeriod
+                  }
+                  onVehicleWashStatusChange={handleSetVehicleWashStatus}
+                />
+              )}
+              <div className="content-grid">
             <form
               className="registration-form"
               noValidate
               onSubmit={handleSubmit}
             >
-              <section className="form-card">
-                <div className="section-heading">
-                  <span className="section-number">01</span>
-                  <div>
-                    <h2>차량 정보 및 차주 연락처</h2>
-                    <p>
-                      차량 정보와 차주 연락처를 입력해 주세요. 결제 차량은 결제 정보에서 지정합니다.
-                    </p>
-                  </div>
-                </div>
+              <VehicleFormSection
+                description="차량 정보와 차주 연락처를 입력해 주세요. 결제 차량은 결제 정보에서 지정합니다."
+                initiallyCollapsed={Boolean(editingVehicle)}
+                number="01"
+                title="차량 정보 및 차주 연락처"
+              >
 
                 <div className="field-grid">
                   <label className="field">
@@ -1931,16 +2759,15 @@ export default function Home() {
                     </span>
                   </label>
                 )}
-              </section>
+              </VehicleFormSection>
 
-              <section className="form-card schedule-card">
-                <div className="section-heading">
-                  <span className="section-number">02</span>
-                  <div>
-                    <h2>관리 주기 및 세차 빈도</h2>
-                    <p>관리 주기와 실제 세차 빈도를 각각 선택해 주세요.</p>
-                  </div>
-                </div>
+              <VehicleFormSection
+                className="schedule-card"
+                description="관리 주기와 실제 세차 빈도를 각각 선택해 주세요."
+                initiallyCollapsed={Boolean(editingVehicle)}
+                number="02"
+                title="관리 주기 및 세차 빈도"
+              >
 
                 <fieldset className="cycle-fieldset">
                   <legend className="field-label">관리 주기 (대분류) <em>*</em></legend>
@@ -2062,10 +2889,10 @@ export default function Home() {
                         <option value="premium">프리미엄 세차 (기존 차량)</option>
                       )}
                       {form.service === "interior" && (
-                        <option value="interior">내부 세차 (기존 차량)</option>
+                        <option value="interior">내부만 (기존 차량)</option>
                       )}
-                      <option value="standard">외부 세차</option>
-                      <option value="inside-out">내부 + 외부 세차</option>
+                      <option value="standard">외부</option>
+                      <option value="inside-out">외부+내부</option>
                     </select>
                   </label>
                 </div>
@@ -2114,20 +2941,19 @@ export default function Home() {
                   </span>
                 )}
 
-              </section>
+              </VehicleFormSection>
 
-              <section className="form-card vehicle-cost-card">
-                <div className="section-heading">
-                  <span className="section-number">03</span>
-                  <div>
-                    <h2>세차 비용{editingVehicle ? " 수정" : ""}</h2>
-                    <p>
-                      {editingVehicle
-                        ? "관리 주기와 관계없이 비용은 1개월(4주) 기준으로 입력합니다."
-                        : "비용은 1개월(4주) 기준으로 입력하고, 가족 묶음 합계를 함께 계산합니다."}
-                    </p>
-                  </div>
-                </div>
+              <VehicleFormSection
+                className="vehicle-cost-card"
+                description={
+                  editingVehicle
+                    ? "관리 주기와 관계없이 비용은 1개월(4주) 기준으로 입력합니다."
+                    : "비용은 1개월(4주) 기준으로 입력하고, 가족 묶음 합계를 함께 계산합니다."
+                }
+                initiallyCollapsed={Boolean(editingVehicle)}
+                number="03"
+                title={`세차 비용${editingVehicle ? " 수정" : ""}`}
+              >
 
                 <div className="payment-fields">
                   <label className="field">
@@ -2248,16 +3074,15 @@ export default function Home() {
                     {formatWon(estimatedBundleCosts.discount)}
                   </small>
                 </div>
-              </section>
+              </VehicleFormSection>
 
-              <section className="form-card payment-card">
-                <div className="section-heading">
-                  <span className="section-number">04</span>
-                  <div>
-                    <h2>결제 정보 및 묶음 차량</h2>
-                    <p>가족 묶음에서 실제 결제하는 차량을 지정해 주세요.</p>
-                  </div>
-                </div>
+              <VehicleFormSection
+                className="payment-card"
+                description="가족 묶음에서 실제 결제하는 차량을 지정해 주세요."
+                initiallyCollapsed={Boolean(editingVehicle)}
+                number="04"
+                title="결제 정보 및 묶음 차량"
+              >
 
                 <div className="field payer-vehicle-field">
                   <label className="field" htmlFor="payerVehicleSearch">
@@ -2498,7 +3323,7 @@ export default function Home() {
                     }
                   />
                 </label>
-              </section>
+              </VehicleFormSection>
 
               <div className="form-footer">
                 <span><em>*</em> 표시는 필수 입력 항목입니다.</span>
@@ -2595,57 +3420,25 @@ export default function Home() {
                 </div>
               </section>
             </aside>
-          </div>}
+              </div>
+            </>
+          )}
 
           {!isCreatingVehicle && <section className="recent-section vehicle-management-list">
             <div className="recent-heading">
               <div>
                 <h2>등록 차량 목록</h2>
-                <p>차량별 기본 정보와 정기 세차 주기를 확인할 수 있어요.</p>
+                <p>차량별 기본 정보와 세차 종류를 확인할 수 있어요.</p>
               </div>
               <span className="recent-count">
                 {filteredVehicles.length}
-                {selectedVehicleApartments.length !== APARTMENTS.length ||
-                vehicleSearchTerm
+                {vehicleSearchTerm || hasVehicleConditionFilters
                   ? ` / ${vehicles.length}`
                   : ""}
                 대 등록
               </span>
             </div>
             <div className="vehicle-list-controls">
-              <div
-                aria-label="아파트별 차량 필터"
-                className="vehicle-apartment-filter-options"
-                role="group"
-              >
-                <label
-                  className={`vehicle-apartment-filter-option ${selectedVehicleApartments.length === APARTMENTS.length ? "vehicle-apartment-filter-option-selected" : ""}`}
-                >
-                  <input
-                    checked={selectedVehicleApartments.length === APARTMENTS.length}
-                    onChange={toggleAllVehicleApartments}
-                    type="checkbox"
-                  />
-                  <span>전체</span>
-                </label>
-                {APARTMENTS.map((apartment) => (
-                  <label
-                    className={`vehicle-apartment-filter-option ${selectedVehicleApartments.includes(apartment.value) ? "vehicle-apartment-filter-option-selected" : ""}`}
-                    key={apartment.value}
-                  >
-                    <input
-                      checked={selectedVehicleApartments.includes(
-                        apartment.value,
-                      )}
-                      onChange={() =>
-                        toggleVehicleApartment(apartment.value)
-                      }
-                      type="checkbox"
-                    />
-                    <span>{apartment.value}</span>
-                  </label>
-                ))}
-              </div>
               <label className="field vehicle-search-field">
                 <span className="field-label">차량 검색</span>
                 <input
@@ -2656,6 +3449,169 @@ export default function Home() {
                   value={vehicleSearch}
                 />
               </label>
+              <div className="vehicle-condition-filters">
+                <div className="vehicle-condition-heading">
+                  <span className="field-label">상세 조건</span>
+                  <button
+                    className="vehicle-condition-reset"
+                    disabled={!hasVehicleConditionFilters}
+                    onClick={() => {
+                      setSelectedVehicleApartments(
+                        APARTMENTS.map((apartment) => apartment.value),
+                      );
+                      setVehiclePaymentMethodFilter("");
+                      setVehicleBillingTimingFilter("");
+                      setVehicleManagementPeriodFilter("");
+                      setVehicleWashFrequencyFilter("");
+                      setVehicleServiceFilter("");
+                      setVehicleStatusFilter("");
+                    }}
+                    type="button"
+                  >
+                    조건 초기화
+                  </button>
+                </div>
+                <div className="vehicle-condition-grid">
+                  <fieldset className="vehicle-apartment-condition">
+                    <legend className="field-label">아파트</legend>
+                    <div
+                      aria-label="아파트 조건"
+                      className="vehicle-apartment-filter-options"
+                      role="group"
+                    >
+                      <label
+                        className={`vehicle-apartment-filter-option ${selectedVehicleApartments.length === APARTMENTS.length ? "vehicle-apartment-filter-option-selected" : ""}`}
+                      >
+                        <input
+                          checked={
+                            selectedVehicleApartments.length ===
+                            APARTMENTS.length
+                          }
+                          onChange={toggleAllVehicleApartments}
+                          type="checkbox"
+                        />
+                        <span>전체</span>
+                      </label>
+                      {APARTMENTS.map((apartment) => (
+                        <label
+                          className={`vehicle-apartment-filter-option ${selectedVehicleApartments.includes(apartment.value) ? "vehicle-apartment-filter-option-selected" : ""}`}
+                          key={apartment.value}
+                        >
+                          <input
+                            checked={selectedVehicleApartments.includes(
+                              apartment.value,
+                            )}
+                            onChange={() =>
+                              toggleVehicleApartment(apartment.value)
+                            }
+                            type="checkbox"
+                          />
+                          <span>{apartment.value}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </fieldset>
+                  <label className="field">
+                    <span className="field-label">결제 수단</span>
+                    <select
+                      aria-label="결제 수단 조건"
+                      onChange={(event) =>
+                        setVehiclePaymentMethodFilter(event.target.value)
+                      }
+                      value={vehiclePaymentMethodFilter}
+                    >
+                      <option value="">전체</option>
+                      {PAYMENT_METHODS.map((method) => (
+                        <option key={method.value} value={method.value}>
+                          {method.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="field">
+                    <span className="field-label">결제 구분</span>
+                    <select
+                      aria-label="결제 구분 조건"
+                      onChange={(event) =>
+                        setVehicleBillingTimingFilter(event.target.value)
+                      }
+                      value={vehicleBillingTimingFilter}
+                    >
+                      <option value="">전체</option>
+                      {BILLING_TIMINGS.map((timing) => (
+                        <option key={timing.value} value={timing.value}>
+                          {timing.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="field">
+                    <span className="field-label">관리 주기</span>
+                    <select
+                      aria-label="관리 주기 조건"
+                      onChange={(event) =>
+                        setVehicleManagementPeriodFilter(event.target.value)
+                      }
+                      value={vehicleManagementPeriodFilter}
+                    >
+                      <option value="">전체</option>
+                      {MANAGEMENT_PERIODS.map((period) => (
+                        <option key={period.value} value={period.value}>
+                          {period.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="field">
+                    <span className="field-label">세차 주기</span>
+                    <select
+                      aria-label="세차 주기 조건"
+                      onChange={(event) =>
+                        setVehicleWashFrequencyFilter(event.target.value)
+                      }
+                      value={vehicleWashFrequencyFilter}
+                    >
+                      <option value="">전체</option>
+                      {WASH_FREQUENCIES.map((frequency) => (
+                        <option key={frequency.value} value={frequency.value}>
+                          {frequency.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="field">
+                    <span className="field-label">세차 종류</span>
+                    <select
+                      aria-label="세차 종류 조건"
+                      onChange={(event) =>
+                        setVehicleServiceFilter(event.target.value)
+                      }
+                      value={vehicleServiceFilter}
+                    >
+                      <option value="">전체</option>
+                      {SERVICE_FILTER_OPTIONS.map((service) => (
+                        <option key={service} value={service}>
+                          {serviceLabel(service)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="field">
+                    <span className="field-label">차량 상태</span>
+                    <select
+                      aria-label="차량 상태 조건"
+                      onChange={(event) =>
+                        setVehicleStatusFilter(event.target.value)
+                      }
+                      value={vehicleStatusFilter}
+                    >
+                      <option value="">전체</option>
+                      <option value="active">세차 진행</option>
+                      <option value="suspended">세차 중단</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
             </div>
             {vehicles.length ? (
               filteredVehicles.length ? (
@@ -2740,77 +3696,66 @@ export default function Home() {
                               className={`vehicle-row vehicle-management-row ${vehicle.isActive ? "" : "vehicle-row-suspended"} ${groupVehicles.length > 0 ? "vehicle-bundle-row" : ""}`}
                               key={vehicle.id}
                             >
-                              <span className="vehicle-row-icon">
-                                <Icon name="car" size={19} />
-                              </span>
-                              <div className="vehicle-main">
-                                <strong className={vehiclePlateClassName(vehicle.plate)}>
-                                  {vehicle.plate}
-                                  {groupVehicles.length > 0 && (
-                                    <span className="vehicle-bundle-plates">
-                                      {" "}
-                                      · 묶음{" "}
-                                      {groupVehicles
-                                        .map((item) => item.plate.slice(-4))
-                                        .join(", ")}
-                                    </span>
-                                  )}
-                                  {paymentVehicle.paymentMethod === "transfer" &&
-                                    paymentVehicle.payerNames.length > 0 && (
-                                      <span className="vehicle-payer-names">
+                              <button
+                                aria-label={`${vehicle.plate} 정보 수정`}
+                                className="vehicle-management-row-main"
+                                onClick={() => beginVehicleEdit(vehicle)}
+                                type="button"
+                              >
+                                <span className="vehicle-row-icon">
+                                  <Icon name="car" size={19} />
+                                </span>
+                                <span className="vehicle-main">
+                                  <strong className={vehiclePlateClassName(vehicle.plate)}>
+                                    {vehicle.plate}
+                                    {groupVehicles.length > 0 && (
+                                      <span className="vehicle-bundle-plates">
                                         {" "}
-                                        · 입금자명{" "}
-                                        {paymentVehicle.payerNames.join(", ")}
+                                        · 묶음{" "}
+                                        {groupVehicles
+                                          .map((item) => item.plate.slice(-4))
+                                          .join(", ")}
                                       </span>
                                     )}
-                                </strong>
-                                <span>
-                                  {[
-                                    vehicle.model,
-                                    vehicleSizeLabel(vehicle.vehicleSize),
-                                    vehicle.apartmentBuilding
-                                      ? `${vehicle.apartmentBuilding}동`
-                                      : "",
-                                    vehicle.parkingFloor,
-                                  ]
-                                    .filter(Boolean)
-                                    .join(" · ")}
+                                    {paymentVehicle.paymentMethod === "transfer" &&
+                                      paymentVehicle.payerNames.length > 0 && (
+                                        <span className="vehicle-payer-names">
+                                          {" "}
+                                          · 입금자명{" "}
+                                          {paymentVehicle.payerNames.join(", ")}
+                                        </span>
+                                      )}
+                                  </strong>
+                                  <span>
+                                    {[
+                                      vehicle.model,
+                                      vehicleSizeLabel(vehicle.vehicleSize),
+                                      vehicle.apartmentBuilding
+                                        ? `${vehicle.apartmentBuilding}동`
+                                        : "",
+                                      vehicle.parkingFloor,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(" · ")}
+                                  </span>
+                                  <small className="vehicle-cost-summary">
+                                    차량 {formatWon(vehicleTotalCost(vehicle))}
+                                    {vehicle.vatApplicable ? " (부가세 포함)" : ""}
+                                    {bundleCost !== null
+                                      ? ` · 묶음 전체 ${formatWon(bundleCost)}`
+                                      : ""}
+                                  </small>
                                 </span>
-                                <small className="vehicle-cost-summary">
-                                  차량 {formatWon(vehicleTotalCost(vehicle))}
-                                  {vehicle.vatApplicable ? " (부가세 포함)" : ""}
-                                  {bundleCost !== null
-                                    ? ` · 묶음 전체 ${formatWon(bundleCost)}`
-                                    : ""}
-                                </small>
-                              </div>
-                              <span className="vehicle-schedule">
-                                {managementPeriodLabel(vehicle.managementPeriod)} ·{" "}
-                                {washFrequencyLabel(vehicle.washFrequency)} ·{" "}
-                                {vehicle.weekdays.join(", ")} · 담당{" "}
-                                {employees.find((employee) =>
-                                  employee.assignedApartments.includes(
-                                    vehicle.apartmentName,
-                                  ),
-                                )?.name ?? "미배정"}
-                              </span>
-                              <span className="vehicle-status">
-                                <span /> {vehicleServiceLabel(vehicle)}
-                              </span>
-                              {!vehicle.isActive && (
-                                <span className="vehicle-state-badge vehicle-state-badge-suspended">
-                                  일시 중단
+                                <span className="vehicle-status">
+                                  <span /> {vehicleServiceLabel(vehicle)}
                                 </span>
-                              )}
+                                {!vehicle.isActive && (
+                                  <span className="vehicle-state-badge vehicle-state-badge-suspended">
+                                    일시 중단
+                                  </span>
+                                )}
+                              </button>
                               <div className="vehicle-row-actions">
-                                <button
-                                  aria-label={`${vehicle.plate} 정보 수정`}
-                                  className="vehicle-edit-button"
-                                  onClick={() => beginVehicleEdit(vehicle)}
-                                  type="button"
-                                >
-                                  정보 수정
-                                </button>
                                 <button
                                   aria-label={`${vehicle.plate} 차량 삭제`}
                                   className="vehicle-delete-button"
@@ -2892,10 +3837,125 @@ export default function Home() {
               employees={employees}
               logs={logs}
               vehiclePostponements={vehiclePostponements}
+              vehicleWashAdditions={vehicleWashAdditions}
+              vehicleWashCancellations={vehicleWashCancellations}
+              vehicleWashMemos={vehicleWashMemos}
               vehicleWashRecords={vehicleWashRecords}
+              vehicleWashReschedules={vehicleWashReschedules}
+              vehicleWashServiceOverrides={vehicleWashServiceOverrides}
+              vehicleScheduleHorizons={vehicleScheduleHorizons}
               vehicles={vehicles}
+              onVehicleScheduleCancel={handleCancelVehicleWashSchedule}
+              onVehicleWashReschedule={handleSetVehicleWashReschedule}
+              onVehicleScheduleAdd={handleAddVehicleWashSchedule}
+              onVehicleSchedulePeriodExtend={
+                handleExtendVehicleSchedulePeriod
+              }
               onVehicleWashStatusChange={handleSetVehicleWashStatus}
+              onVehicleEdit={openVehicleEditor}
             />
+          ) : activeView === "backup" ? (
+            <>
+              <div className="page-heading backup-page-heading">
+                <div>
+                  <div className="eyebrow">
+                    <span className="eyebrow-dot" /> 데이터 관리
+                  </div>
+                  <h1>백업</h1>
+                  <p>
+                    등록 차량과 세차 일정 데이터를 파일로 내보내거나 복원하세요.
+                  </p>
+                </div>
+                <div className="vehicle-backup-actions">
+                  <button
+                    className="vehicle-backup-button"
+                    disabled={isImportingBackup || vehicles.length === 0}
+                    onClick={exportWorkspaceBackup}
+                    type="button"
+                  >
+                    백업 내보내기
+                  </button>
+                  <button
+                    className="vehicle-backup-button"
+                    disabled={isImportingBackup}
+                    onClick={() => backupInputRef.current?.click()}
+                    type="button"
+                  >
+                    {isImportingBackup ? "백업 적용 중..." : "백업 가져오기"}
+                  </button>
+                  <input
+                    accept="application/json,.json"
+                    aria-label="백업 파일 선택"
+                    className="vehicle-backup-file-input"
+                    onChange={(event) => {
+                      const input = event.currentTarget;
+                      const file = input.files?.[0] ?? null;
+                      void importWorkspaceBackup(file).finally(() => {
+                        input.value = "";
+                      });
+                    }}
+                    ref={backupInputRef}
+                    type="file"
+                  />
+                </div>
+              </div>
+              {backupNotice && (
+                <div
+                  className={`notice${backupNoticeType === "error" ? " notice-error" : ""}`}
+                  role={backupNoticeType === "error" ? "alert" : "status"}
+                >
+                  <span className="notice-icon">
+                    <Icon
+                      name={backupNoticeType === "error" ? "bell" : "check"}
+                      size={14}
+                    />
+                  </span>
+                  <span>{backupNotice}</span>
+                </div>
+              )}
+              <section className="recent-section backup-data-section">
+                <div className="recent-heading">
+                  <div>
+                    <h2>백업에 포함되는 데이터</h2>
+                    <p>
+                      차량 정보와 현재 저장된 세차 일정 정보를 함께 보관합니다.
+                    </p>
+                  </div>
+                </div>
+                <div className="backup-data-grid">
+                  <article>
+                    <strong>등록 차량</strong>
+                    <span>{vehicles.length}대</span>
+                  </article>
+                  <article>
+                    <strong>세차 완료 · 연기</strong>
+                    <span>
+                      {vehicleWashRecords.length + vehiclePostponements.length}건
+                    </span>
+                  </article>
+                  <article>
+                    <strong>세차 메모</strong>
+                    <span>{vehicleWashMemos.length}건</span>
+                  </article>
+                  <article>
+                    <strong>단일 추가 일정</strong>
+                    <span>{vehicleWashAdditions.length}건</span>
+                  </article>
+                  <article>
+                    <strong>일정 변경 · 관리 범위</strong>
+                    <span>
+                      {vehicleWashReschedules.length +
+                        vehicleWashCancellations.length +
+                        vehicleScheduleHorizons.length}
+                      건
+                    </span>
+                  </article>
+                </div>
+                <p className="vehicle-management-note">
+                  가져오기는 백업 데이터와 현재 데이터를 병합합니다. 백업 파일에 없는 차량과 일정 정보는 삭제되지 않습니다.
+                </p>
+              </section>
+            </>
           ) : (
             <PayrollManagement
               employees={employees}
@@ -2948,6 +4008,906 @@ export default function Home() {
         </main>
       </div>
     </div>
+  );
+}
+
+function VehicleFormSection({
+  children,
+  description,
+  initiallyCollapsed,
+  number,
+  title,
+  className = "",
+}: {
+  children: React.ReactNode;
+  description: string;
+  initiallyCollapsed: boolean;
+  number: string;
+  title: string;
+  className?: string;
+}) {
+  const [isExpanded, setIsExpanded] = useState(!initiallyCollapsed);
+  return (
+    <section className={`form-card ${className}`}>
+      <button
+        aria-expanded={isExpanded}
+        className={`section-heading vehicle-form-section-toggle${isExpanded ? " vehicle-form-section-toggle-expanded" : ""}`}
+        onClick={() => setIsExpanded((current) => !current)}
+        type="button"
+      >
+        <span className="section-number">{number}</span>
+        <span className="vehicle-form-section-copy">
+          <span
+            aria-level={2}
+            className="vehicle-form-section-title"
+            role="heading"
+          >
+            {title}
+          </span>
+          <span className="vehicle-form-section-description">
+            {description}
+          </span>
+        </span>
+        <span className="vehicle-form-section-chevron">
+          <Icon name="chevron" size={16} />
+        </span>
+      </button>
+      {isExpanded && children}
+    </section>
+  );
+}
+
+function VehicleEditSchedulePanel({
+  vehicle,
+  isActive,
+  vehicleScheduleHorizon,
+  vehicleWashRecords,
+  vehiclePostponements,
+  vehicleWashMemos,
+  vehicleWashReschedules,
+  vehicleWashCancellations,
+  vehicleWashAdditions,
+  vehicleWashServiceOverrides,
+  onVehicleScheduleCancel,
+  onVehicleWashReschedule,
+  onVehicleWashServiceOverrideChange,
+  onVehicleScheduleAdd,
+  onVehicleSchedulePeriodExtend,
+  onVehicleWashStatusChange,
+}: {
+  vehicle: Vehicle;
+  isActive: boolean;
+  vehicleScheduleHorizon: VehicleScheduleHorizon | undefined;
+  vehicleWashRecords: VehicleWashRecord[];
+  vehiclePostponements: VehiclePostponementRecord[];
+  vehicleWashMemos: VehicleWashMemo[];
+  vehicleWashReschedules: VehicleWashReschedule[];
+  vehicleWashCancellations: VehicleWashCancellation[];
+  vehicleWashAdditions: VehicleWashAddition[];
+  vehicleWashServiceOverrides: VehicleWashServiceOverride[];
+  onVehicleScheduleCancel: (
+    vehicleId: string,
+    scheduledDate: string,
+  ) => Promise<VehicleWashCancellation>;
+  onVehicleWashReschedule: (
+    vehicleId: string,
+    scheduledDate: string,
+    rescheduledDate: string,
+  ) => Promise<VehicleWashReschedule>;
+  onVehicleWashServiceOverrideChange: (
+    vehicleId: string,
+    date: string,
+    service: VehicleWashServiceOverride["service"],
+  ) => Promise<VehicleWashServiceOverride>;
+  onVehicleScheduleAdd: (
+    vehicleId: string,
+    date: string,
+  ) => Promise<VehicleWashAddition>;
+  onVehicleSchedulePeriodExtend: (
+    vehicleId: string,
+  ) => Promise<VehicleScheduleHorizon>;
+  onVehicleWashStatusChange: (
+    vehicleId: string,
+    date: string,
+    status: VehicleWashStatus,
+    memo?: string,
+  ) => Promise<VehicleWashStatusResult>;
+}) {
+  const [scheduleAddDate, setScheduleAddDate] = useState("");
+  const [scheduleDateRange, setScheduleDateRange] = useState(() =>
+    defaultScheduleDateRange(localDateString(new Date())),
+  );
+  const [scheduleDateRangeDraft, setScheduleDateRangeDraft] = useState(() =>
+    defaultScheduleDateRange(localDateString(new Date())),
+  );
+  const [visibleScheduleMonth, setVisibleScheduleMonth] = useState(() =>
+    localDateString(new Date()).slice(0, 7),
+  );
+  const [selectedScheduleDate, setSelectedScheduleDate] = useState(() =>
+    localDateString(new Date()),
+  );
+  const [pendingScheduleKey, setPendingScheduleKey] = useState<string | null>(
+    null,
+  );
+  const [pendingStatusKey, setPendingStatusKey] = useState<string | null>(
+    null,
+  );
+  const [pendingAction, setPendingAction] = useState<
+    "add" | "extend" | null
+  >(null);
+  const [postponementDate, setPostponementDate] = useState<string | null>(null);
+  const [postponementMemoDraft, setPostponementMemoDraft] = useState("");
+  const [postponementMemoError, setPostponementMemoError] = useState("");
+  const [isSavingPostponementMemo, setIsSavingPostponementMemo] =
+    useState(false);
+  const [notice, setNotice] = useState("");
+  const [noticeType, setNoticeType] = useState<"success" | "error">("success");
+  const todayDate = localDateString(new Date());
+  const dateRange = scheduleDateRange;
+  const isScheduleDateRangeValid =
+    Boolean(scheduleDateRangeDraft.startDate && scheduleDateRangeDraft.endDate) &&
+    scheduleDateRangeDraft.startDate <= scheduleDateRangeDraft.endDate;
+  const startTimestamp = new Date(
+    `${dateRange.startDate}T00:00:00.000Z`,
+  ).getTime();
+  const endTimestamp = new Date(
+    `${dateRange.endDate}T00:00:00.000Z`,
+  ).getTime();
+  const scheduleThroughDate = vehicleScheduleHorizon?.throughDate;
+  const reschedules = vehicleWashReschedules.filter(
+    (item) => item.vehicleId === vehicle.id,
+  );
+  const cancellations = vehicleWashCancellations.filter(
+    (item) => item.vehicleId === vehicle.id,
+  );
+  const additions = vehicleWashAdditions.filter(
+    (item) => item.vehicleId === vehicle.id,
+  );
+  const serviceOverrides = vehicleWashServiceOverrides.filter(
+    (item) => item.vehicleId === vehicle.id,
+  );
+  const records = vehicleWashRecords.filter(
+    (item) =>
+      item.vehicleId === vehicle.id &&
+      item.date >= dateRange.startDate &&
+      item.date <= dateRange.endDate,
+  );
+  const postponements = vehiclePostponements.filter(
+    (item) =>
+      item.vehicleId === vehicle.id &&
+      item.date >= dateRange.startDate &&
+      item.date <= dateRange.endDate,
+  );
+  const memos = vehicleWashMemos.filter(
+    (item) =>
+      item.vehicleId === vehicle.id &&
+      item.date >= dateRange.startDate &&
+      item.date <= dateRange.endDate,
+  );
+  const completedDates = new Set([
+    ...records.map((item) => item.date),
+    ...postponements
+      .filter((item) => item.status === "postponed_completed")
+      .map((item) => item.date),
+  ]);
+  const postponementsByDate = new Map(
+    postponements.map((item) => [item.date, item]),
+  );
+  const memosByDate = new Map(memos.map((item) => [item.date, item.memo]));
+  const dates = new Set([
+    ...records.map((item) => item.date),
+    ...postponements.map((item) => item.date),
+    ...memos.map((item) => item.date),
+  ]);
+  const scheduledVehicle = isActive ? vehicle : { ...vehicle, isActive: false };
+  for (
+    let timestamp = startTimestamp;
+    timestamp <= endTimestamp;
+    timestamp += 24 * 60 * 60 * 1000
+  ) {
+    const date = new Date(timestamp).toISOString().slice(0, 10);
+    if (
+      isVehicleScheduledOnDate(
+        scheduledVehicle,
+        date,
+        reschedules,
+        scheduleThroughDate,
+        cancellations,
+        additions,
+      )
+    ) {
+      dates.add(date);
+    }
+  }
+  const entries = [...dates]
+    .filter(
+      (date) =>
+        date >= dateRange.startDate && date <= dateRange.endDate,
+    )
+    .sort()
+    .map((date) => {
+      const isScheduled = isVehicleScheduledOnDate(
+        scheduledVehicle,
+        date,
+        reschedules,
+        scheduleThroughDate,
+        cancellations,
+        additions,
+      );
+      const isCompleted = completedDates.has(date);
+      const postponement = postponementsByDate.get(date);
+      const reschedule = reschedules.find(
+        (item) => item.rescheduledDate === date,
+      );
+      const status: VehicleWashStatus =
+        postponement?.status === "postponed_completed"
+          ? "postponed_completed"
+          : isCompleted
+            ? "completed"
+            : postponement
+              ? "postponed"
+              : "scheduled";
+      const service = getVehicleWashServiceOnDate(
+        scheduledVehicle,
+        date,
+        reschedules,
+        scheduleThroughDate,
+        cancellations,
+        additions,
+        serviceOverrides,
+      );
+      const canChangeService =
+        isScheduled && vehicle.service !== "premium";
+      return {
+        canChangeService,
+        canDelete: isScheduled,
+        canReschedule: isScheduled,
+        date,
+        service,
+        memo: memosByDate.get(date) ?? "",
+        scheduledDate: reschedule?.scheduledDate ?? date,
+        status,
+      };
+    });
+  const calendarMonthDate = new Date(
+    `${visibleScheduleMonth}-01T00:00:00.000Z`,
+  );
+  const calendarYear = calendarMonthDate.getUTCFullYear();
+  const calendarMonth = calendarMonthDate.getUTCMonth();
+  const calendarDayCount = new Date(
+    Date.UTC(calendarYear, calendarMonth + 1, 0),
+  ).getUTCDate();
+  const calendarStartOffset = (calendarMonthDate.getUTCDay() + 6) % 7;
+  const calendarCellCount =
+    Math.ceil((calendarStartOffset + calendarDayCount) / 7) * 7;
+  const calendarEntryByDate = new Map(
+    entries.map((entry) => [entry.date, entry]),
+  );
+  const firstCalendarMonth = dateRange.startDate.slice(0, 7);
+  const lastCalendarMonth = dateRange.endDate.slice(0, 7);
+  const canExtendSchedulePeriod =
+    isActive &&
+    Boolean(scheduleThroughDate) &&
+    todayDate >= (scheduleThroughDate ?? "");
+  const weekdaySummary =
+    vehicle.washFrequency === "monthly"
+      ? "매월"
+      : vehicle.weekdays.length
+        ? vehicle.weekdays.map((day) => `${day}요일`).join(", ")
+        : "요일 미설정";
+  const scheduleSummary = [
+    washFrequencyLabel(vehicle.washFrequency),
+    weekdaySummary,
+    managementPeriodLabel(vehicle.managementPeriod),
+  ].join(" · ");
+
+  function shiftVisibleScheduleMonth(months: number) {
+    const nextMonth = new Date(
+      Date.UTC(calendarYear, calendarMonth + months, 1),
+    )
+      .toISOString()
+      .slice(0, 7);
+    if (nextMonth >= firstCalendarMonth && nextMonth <= lastCalendarMonth) {
+      setVisibleScheduleMonth(nextMonth);
+    }
+  }
+
+  function applyScheduleDateRange() {
+    if (!isScheduleDateRangeValid) return;
+    setScheduleDateRange(scheduleDateRangeDraft);
+    const firstMonth = scheduleDateRangeDraft.startDate.slice(0, 7);
+    const lastMonth = scheduleDateRangeDraft.endDate.slice(0, 7);
+    setVisibleScheduleMonth((currentMonth) =>
+      currentMonth < firstMonth
+        ? firstMonth
+        : currentMonth > lastMonth
+          ? lastMonth
+          : currentMonth,
+    );
+    setSelectedScheduleDate((currentDate) =>
+      currentDate < scheduleDateRangeDraft.startDate ||
+      currentDate > scheduleDateRangeDraft.endDate
+        ? scheduleDateRangeDraft.startDate
+        : currentDate,
+    );
+  }
+
+  async function changeScheduleDate(
+    entry: (typeof entries)[number],
+    rescheduledDate: string,
+  ) {
+    if (
+      !entry.canReschedule ||
+      !rescheduledDate ||
+      rescheduledDate === entry.date
+    ) {
+      return;
+    }
+    const pendingKey = `${vehicle.id}:${entry.scheduledDate}`;
+    setPendingScheduleKey(pendingKey);
+    setNotice("");
+    try {
+      await onVehicleWashReschedule(
+        vehicle.id,
+        entry.scheduledDate,
+        rescheduledDate,
+      );
+      setNotice(
+        rescheduledDate === entry.scheduledDate
+          ? "세차 일정을 원래 날짜로 되돌렸습니다."
+          : "세차 일정을 변경했습니다.",
+      );
+      setNoticeType("success");
+    } catch (error) {
+      setNotice(errorMessage(error, "세차 일정을 변경하지 못했습니다."));
+      setNoticeType("error");
+    } finally {
+      setPendingScheduleKey(null);
+    }
+  }
+
+  async function changeScheduleService(
+    entry: (typeof entries)[number],
+    service: VehicleWashServiceOverride["service"],
+  ) {
+    if (!entry.canChangeService || entry.service === service) return;
+    setPendingScheduleKey(`${vehicle.id}:${entry.scheduledDate}`);
+    setNotice("");
+    try {
+      await onVehicleWashServiceOverrideChange(vehicle.id, entry.date, service);
+      setNotice(
+        `${formatScheduleDate(entry.date)} 세차 종류를 ${serviceLabel(service)}(으)로 변경했습니다.`,
+      );
+      setNoticeType("success");
+    } catch (error) {
+      setNotice(errorMessage(error, "세차 종류를 저장하지 못했습니다."));
+      setNoticeType("error");
+    } finally {
+      setPendingScheduleKey(null);
+    }
+  }
+
+  async function deleteSchedule(entry: (typeof entries)[number]) {
+    if (!entry.canDelete) return;
+    if (
+      !window.confirm(
+        `${formatScheduleDate(entry.date)} 세차 일정과 완료 기록을 삭제할까요? 삭제 후에는 복구할 수 없습니다.`,
+      )
+    ) {
+      return;
+    }
+    const pendingKey = `${vehicle.id}:${entry.scheduledDate}`;
+    setPendingScheduleKey(pendingKey);
+    setNotice("");
+    try {
+      await onVehicleScheduleCancel(vehicle.id, entry.scheduledDate);
+      setNotice("세차 일정을 삭제했습니다.");
+      setNoticeType("success");
+    } catch (error) {
+      setNotice(errorMessage(error, "세차 일정을 삭제하지 못했습니다."));
+      setNoticeType("error");
+    } finally {
+      setPendingScheduleKey(null);
+    }
+  }
+
+  async function saveScheduleStatus(
+    date: string,
+    status: VehicleWashStatus,
+    memo?: string,
+  ): Promise<string | null> {
+    setPendingStatusKey(`${vehicle.id}:${date}`);
+    setNotice("");
+    try {
+      await onVehicleWashStatusChange(vehicle.id, date, status, memo);
+      setNotice(`${vehicleWashStatusLabel(status)} 상태로 변경했습니다.`);
+      setNoticeType("success");
+      return null;
+    } catch (error) {
+      const message = errorMessage(error, "세차 상태를 저장하지 못했습니다.");
+      setNotice(message);
+      setNoticeType("error");
+      return message;
+    } finally {
+      setPendingStatusKey(null);
+    }
+  }
+
+  function selectScheduleStatus(
+    entry: (typeof entries)[number],
+    status: VehicleWashStatus,
+  ) {
+    if (status === "postponed") {
+      setPostponementDate(entry.date);
+      setPostponementMemoDraft(
+        entry.status === "postponed" ||
+          entry.status === "postponed_completed"
+          ? entry.memo
+          : "",
+      );
+      setPostponementMemoError("");
+      return;
+    }
+    void saveScheduleStatus(entry.date, status);
+  }
+
+  async function savePostponementMemo() {
+    if (!postponementDate) return;
+    setIsSavingPostponementMemo(true);
+    setPostponementMemoError("");
+    const error = await saveScheduleStatus(
+      postponementDate,
+      "postponed",
+      postponementMemoDraft,
+    );
+    if (error) {
+      setPostponementMemoError(error);
+    } else {
+      setPostponementDate(null);
+    }
+    setIsSavingPostponementMemo(false);
+  }
+
+  async function addSchedule() {
+    if (!scheduleAddDate) {
+      setNotice("추가할 세차 날짜를 선택해 주세요.");
+      setNoticeType("error");
+      return;
+    }
+    setPendingAction("add");
+    setNotice("");
+    try {
+      const saved = await onVehicleScheduleAdd(vehicle.id, scheduleAddDate);
+      setScheduleAddDate("");
+      setNotice(
+        `${formatScheduleDate(saved.date)}에 세차 일정을 추가했습니다.`,
+      );
+      setNoticeType("success");
+    } catch (error) {
+      setNotice(errorMessage(error, "세차 일정을 추가하지 못했습니다."));
+      setNoticeType("error");
+    } finally {
+      setPendingAction(null);
+    }
+  }
+
+  async function extendSchedulePeriod() {
+    if (!canExtendSchedulePeriod) return;
+    setPendingAction("extend");
+    setNotice("");
+    try {
+      const saved = await onVehicleSchedulePeriodExtend(vehicle.id);
+      setNotice(
+        `다음 관리 주기 일정을 ${formatScheduleDate(saved.throughDate)}까지 추가했습니다.`,
+      );
+      setNoticeType("success");
+    } catch (error) {
+      setNotice(
+        errorMessage(error, "다음 관리 주기 일정을 추가하지 못했습니다."),
+      );
+      setNoticeType("error");
+    } finally {
+      setPendingAction(null);
+    }
+  }
+
+  return (
+    <section className="form-card vehicle-edit-schedule-card">
+      <div className="vehicle-edit-schedule-heading">
+        <div>
+          <h2 className="vehicle-edit-schedule-title">일자별 세차 일정</h2>
+          <p className="vehicle-edit-schedule-summary">{scheduleSummary}</p>
+          <p className="vehicle-edit-schedule-range">
+            {`${formatScheduleDate(dateRange.startDate)} ~ ${formatScheduleDate(dateRange.endDate)} 기간의 일정입니다.`}
+          </p>
+        </div>
+        <span className="vehicle-edit-schedule-plate">
+          {vehicle.plate}
+        </span>
+      </div>
+      {notice && (
+        <div
+          className={`notice notice-${noticeType}`}
+          role={noticeType === "error" ? "alert" : "status"}
+        >
+          {notice}
+        </div>
+      )}
+      <div className="vehicle-edit-schedule-overview">
+        <section
+          aria-label="세차 일정 달력"
+          className="vehicle-edit-schedule-calendar"
+        >
+          <div className="vehicle-edit-schedule-calendar-heading">
+            <button
+              aria-label="이전 달"
+              disabled={visibleScheduleMonth <= firstCalendarMonth}
+              onClick={() => shiftVisibleScheduleMonth(-1)}
+              type="button"
+            >
+              ‹
+            </button>
+            <h3>
+              {new Intl.DateTimeFormat("ko-KR", {
+                month: "long",
+                timeZone: "UTC",
+                year: "numeric",
+              }).format(calendarMonthDate)}
+            </h3>
+            <button
+              aria-label="다음 달"
+              disabled={visibleScheduleMonth >= lastCalendarMonth}
+              onClick={() => shiftVisibleScheduleMonth(1)}
+              type="button"
+            >
+              ›
+            </button>
+          </div>
+          <div className="vehicle-edit-schedule-calendar-grid">
+            {["월", "화", "수", "목", "금", "토", "일"].map((weekday) => (
+              <span
+                className="vehicle-edit-schedule-calendar-weekday"
+                key={weekday}
+              >
+                {weekday}
+              </span>
+            ))}
+            {Array.from({ length: calendarCellCount }, (_, index) => {
+              const day = index - calendarStartOffset + 1;
+              if (day < 1 || day > calendarDayCount) {
+                return (
+                  <span
+                    aria-hidden="true"
+                    className="vehicle-edit-schedule-calendar-empty"
+                    key={`empty-${index}`}
+                  />
+                );
+              }
+              const date = `${visibleScheduleMonth}-${String(day).padStart(2, "0")}`;
+              const entry = calendarEntryByDate.get(date);
+              const isInDateRange =
+                date >= dateRange.startDate && date <= dateRange.endDate;
+              return (
+                <button
+                  aria-label={`${formatScheduleDate(date)}${entry ? `, ${vehicleWashStatusLabel(entry.status)}` : ""}`}
+                  aria-pressed={selectedScheduleDate === date}
+                  className={[
+                    "vehicle-edit-schedule-calendar-day",
+                    entry
+                      ? `vehicle-edit-schedule-calendar-day-${entry.status}`
+                      : "",
+                    selectedScheduleDate === date
+                      ? "vehicle-edit-schedule-calendar-day-selected"
+                      : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                  disabled={!isInDateRange}
+                  key={date}
+                  onClick={() => setSelectedScheduleDate(date)}
+                  type="button"
+                >
+                  <span>{day}</span>
+                  {entry && (
+                    <span
+                      aria-hidden="true"
+                      className="vehicle-edit-schedule-calendar-marker"
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+        <div className="vehicle-edit-schedule-list-panel">
+          <div className="vehicle-edit-schedule-list-tools">
+            <h3>전체 일정</h3>
+            <div className="vehicle-edit-schedule-range-controls">
+              <label>
+                <span>조회 시작일</span>
+                <input
+                  aria-label="일정 조회 시작일"
+                  max={scheduleDateRangeDraft.endDate || undefined}
+                  onChange={(event) =>
+                    setScheduleDateRangeDraft((current) => ({
+                      ...current,
+                      startDate: event.target.value,
+                    }))
+                  }
+                  type="date"
+                  value={scheduleDateRangeDraft.startDate}
+                />
+              </label>
+              <label>
+                <span>조회 종료일</span>
+                <input
+                  aria-label="일정 조회 종료일"
+                  min={scheduleDateRangeDraft.startDate || undefined}
+                  onChange={(event) =>
+                    setScheduleDateRangeDraft((current) => ({
+                      ...current,
+                      endDate: event.target.value,
+                    }))
+                  }
+                  type="date"
+                  value={scheduleDateRangeDraft.endDate}
+                />
+              </label>
+              <button
+                className="vehicle-edit-schedule-range-apply"
+                disabled={!isScheduleDateRangeValid}
+                onClick={applyScheduleDateRange}
+                type="button"
+              >
+                기간 적용
+              </button>
+            </div>
+            {!isScheduleDateRangeValid && (
+              <p className="vehicle-edit-schedule-range-error">
+                시작일과 종료일을 올바르게 선택해 주세요.
+              </p>
+            )}
+            <div className="vehicle-edit-schedule-actions">
+              <label>
+                <span>세차 일정 한 건 추가</span>
+                <input
+                  aria-label="추가할 세차 일정 날짜"
+                  disabled={!isActive || pendingAction !== null}
+                  onChange={(event) => setScheduleAddDate(event.target.value)}
+                  type="date"
+                  value={scheduleAddDate}
+                />
+              </label>
+              <button
+                className="vehicle-edit-schedule-add"
+                disabled={
+                  !isActive || !scheduleAddDate || pendingAction !== null
+                }
+                onClick={() => void addSchedule()}
+                type="button"
+              >
+                {pendingAction === "add" ? "추가 중..." : "일정 추가"}
+              </button>
+              <button
+                className="vehicle-edit-schedule-extend"
+                disabled={!canExtendSchedulePeriod || pendingAction !== null}
+                onClick={() => void extendSchedulePeriod()}
+                type="button"
+              >
+                {pendingAction === "extend"
+                  ? "추가 중..."
+                  : "다음 관리 주기 일정 추가"}
+              </button>
+            </div>
+            {scheduleThroughDate && todayDate < scheduleThroughDate && (
+              <p className="vehicle-edit-schedule-hint">
+                관리 주기 일정은 현재 범위 종료일 이후에 추가할 수 있습니다.
+              </p>
+            )}
+          </div>
+          <div className="vehicle-edit-schedule-list">
+            {entries.length ? (
+              <div className="vehicle-edit-schedule-month-entries">
+                {entries.map((entry) => {
+                  const pendingKey = `${vehicle.id}:${entry.scheduledDate}`;
+                  const isPending = pendingScheduleKey === pendingKey;
+                  const isFutureDate = entry.date > todayDate;
+                  return (
+                    <div
+                      className={`vehicle-edit-schedule-entry${entry.date === selectedScheduleDate ? " vehicle-edit-schedule-entry-selected" : ""}`}
+                      key={entry.date}
+                    >
+                      {entry.canReschedule ? (
+                        <label className="vehicle-edit-schedule-date">
+                          <span className="visually-hidden">
+                            {formatScheduleDate(entry.date)} 일정 날짜 수정
+                          </span>
+                          <input
+                            aria-label={`${formatScheduleDate(entry.date)} 일정 날짜 수정`}
+                            disabled={pendingScheduleKey !== null}
+                            onChange={(event) =>
+                              void changeScheduleDate(
+                                entry,
+                                event.target.value,
+                              )
+                            }
+                            type="date"
+                            value={entry.date}
+                          />
+                        </label>
+                      ) : (
+                        <time dateTime={entry.date}>
+                          {formatScheduleDate(entry.date)}
+                        </time>
+                      )}
+                      {entry.canChangeService ? (
+                        <select
+                          aria-label={`${formatScheduleDate(entry.date)} 세차 종류`}
+                          className={`vehicle-edit-schedule-service-select vehicle-edit-schedule-service-${entry.service}`}
+                          disabled={pendingScheduleKey !== null}
+                          onChange={(event) => {
+                            if (
+                              event.target.value === "standard" ||
+                              event.target.value === "interior" ||
+                              event.target.value === "inside-out" ||
+                              event.target.value === "simple"
+                            ) {
+                              void changeScheduleService(
+                                entry,
+                                event.target.value,
+                              );
+                            }
+                          }}
+                          value={entry.service}
+                        >
+                          <option value="standard">외부</option>
+                          <option value="inside-out">외부+내부</option>
+                          <option value="interior">내부만</option>
+                          <option value="simple">간편</option>
+                        </select>
+                      ) : (
+                        <span
+                          className={`vehicle-edit-schedule-service-label vehicle-edit-schedule-service-${entry.service}`}
+                        >
+                          {serviceLabel(entry.service)}
+                        </span>
+                      )}
+                      <select
+                        aria-label={`${formatScheduleDate(entry.date)} 세차 상태`}
+                        className={`schedule-detail-entry-status-select schedule-detail-status-select-${entry.status}`}
+                        disabled={pendingStatusKey !== null}
+                        onChange={(event) => {
+                          if (isVehicleWashStatus(event.target.value)) {
+                            selectScheduleStatus(entry, event.target.value);
+                          }
+                        }}
+                        title={entry.memo || undefined}
+                        value={
+                          entry.status === "postponed_completed"
+                            ? "completed"
+                            : entry.status
+                        }
+                      >
+                        <option value="scheduled">세차 예정</option>
+                        <option
+                          disabled={
+                            isFutureDate &&
+                            entry.status !== "completed" &&
+                            entry.status !== "postponed_completed"
+                          }
+                          value="completed"
+                        >
+                          세차 완료
+                        </option>
+                        <option value="postponed">일정 연기</option>
+                      </select>
+                      {entry.canDelete && (
+                        <button
+                          aria-label={`${formatScheduleDate(entry.date)} 세차 일정 삭제`}
+                          className="vehicle-edit-schedule-delete"
+                          disabled={isPending}
+                          onClick={() => void deleteSchedule(entry)}
+                          type="button"
+                        >
+                          {isPending ? "처리 중..." : "일정 삭제"}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="vehicle-edit-schedule-empty">
+                표시할 세차 일정이 없습니다.
+              </p>
+            )}
+          </div>
+        </div>
+      </div>
+      {postponementDate && (
+        <div
+          className="vehicle-summary-backdrop postponement-memo-backdrop"
+          onClick={() => {
+            if (!isSavingPostponementMemo) setPostponementDate(null);
+          }}
+        >
+          <section
+            aria-labelledby="vehicle-edit-postponement-memo-title"
+            aria-modal="true"
+            className="vehicle-summary-dialog schedule-add-dialog"
+            onClick={(event) => event.stopPropagation()}
+            role="dialog"
+          >
+            <header className="vehicle-summary-header">
+              <div>
+                <span className="eyebrow">
+                  <span className="eyebrow-dot" /> 세차 일정
+                </span>
+                <h2 id="vehicle-edit-postponement-memo-title">
+                  일정 연기 메모
+                </h2>
+                <p>
+                  {vehicle.plate} · {formatScheduleDate(postponementDate)}
+                </p>
+              </div>
+              <button
+                aria-label="일정 연기 메모 창 닫기"
+                className="vehicle-summary-close"
+                disabled={isSavingPostponementMemo}
+                onClick={() => setPostponementDate(null)}
+                type="button"
+              >
+                ×
+              </button>
+            </header>
+            <form
+              className="schedule-add-form postponement-memo-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void savePostponementMemo();
+              }}
+            >
+              <label>
+                <span>연기 사유 또는 변경 예정일</span>
+                <textarea
+                  autoFocus
+                  disabled={isSavingPostponementMemo}
+                  maxLength={5000}
+                  onChange={(event) =>
+                    setPostponementMemoDraft(event.target.value)
+                  }
+                  placeholder="일정 연기 메모를 입력하세요."
+                  rows={4}
+                  value={postponementMemoDraft}
+                />
+              </label>
+              {postponementMemoError && (
+                <div className="notice notice-error" role="alert">
+                  {postponementMemoError}
+                </div>
+              )}
+              <footer className="vehicle-summary-footer">
+                <button
+                  className="vehicle-summary-cancel"
+                  disabled={isSavingPostponementMemo}
+                  onClick={() => setPostponementDate(null)}
+                  type="button"
+                >
+                  취소
+                </button>
+                <button
+                  className="submit-button"
+                  disabled={isSavingPostponementMemo}
+                  type="submit"
+                >
+                  {isSavingPostponementMemo ? "저장 중..." : "일정 연기"}
+                </button>
+              </footer>
+            </form>
+          </section>
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -3236,70 +5196,129 @@ function ScheduleManagement({
   employees,
   logs,
   vehiclePostponements,
+  vehicleScheduleHorizons,
+  vehicleWashAdditions,
+  vehicleWashCancellations,
+  vehicleWashMemos,
   vehicleWashRecords,
+  vehicleWashReschedules,
+  vehicleWashServiceOverrides,
   vehicles,
+  onVehicleScheduleCancel,
+  onVehicleWashReschedule,
+  onVehicleScheduleAdd,
+  onVehicleSchedulePeriodExtend,
   onVehicleWashStatusChange,
+  onVehicleEdit,
 }: {
   employees: Employee[];
   logs: WashLog[];
   vehiclePostponements: VehiclePostponementRecord[];
+  vehicleScheduleHorizons: VehicleScheduleHorizon[];
+  vehicleWashAdditions: VehicleWashAddition[];
+  vehicleWashCancellations: VehicleWashCancellation[];
+  vehicleWashMemos: VehicleWashMemo[];
   vehicleWashRecords: VehicleWashRecord[];
+  vehicleWashReschedules: VehicleWashReschedule[];
+  vehicleWashServiceOverrides: VehicleWashServiceOverride[];
   vehicles: Vehicle[];
+  onVehicleScheduleCancel: (
+    vehicleId: string,
+    scheduledDate: string,
+  ) => Promise<VehicleWashCancellation>;
+  onVehicleWashReschedule: (
+    vehicleId: string,
+    scheduledDate: string,
+    rescheduledDate: string,
+  ) => Promise<VehicleWashReschedule>;
+  onVehicleScheduleAdd: (
+    vehicleId: string,
+    date: string,
+  ) => Promise<VehicleWashAddition>;
+  onVehicleSchedulePeriodExtend: (
+    vehicleId: string,
+  ) => Promise<VehicleScheduleHorizon>;
   onVehicleWashStatusChange: (
     vehicleId: string,
     date: string,
     status: VehicleWashStatus,
-    memo: string,
+    memo?: string,
   ) => Promise<VehicleWashStatusResult>;
+  onVehicleEdit: (vehicle: Vehicle) => void;
 }) {
   const [selectedDate, setSelectedDate] = useState(() =>
     localDateString(new Date()),
   );
-  const [selectedApartments, setSelectedApartments] = useState<string[]>(
-    () => APARTMENTS.map((apartment) => apartment.value),
+  const [visibleCalendarMonth, setVisibleCalendarMonth] = useState(() =>
+    localDateString(new Date()).slice(0, 7),
   );
+  const [isCalendarMonthPickerOpen, setIsCalendarMonthPickerOpen] =
+    useState(false);
+  const [scheduleDetailVehicleId, setScheduleDetailVehicleId] = useState<
+    string | null
+  >(null);
+  const [scheduleDateRangeDraft, setScheduleDateRangeDraft] = useState(() =>
+    defaultScheduleDateRange(localDateString(new Date())),
+  );
+  const [scheduleDateRange, setScheduleDateRange] = useState(() =>
+    defaultScheduleDateRange(localDateString(new Date())),
+  );
+  const scheduleDetailFocusRef = useRef<HTMLButtonElement | null>(null);
+  const [selectedApartmentArea, setSelectedApartmentArea] = useState<
+    "guwol" | "songdo"
+  >("guwol");
   const [pendingVehicleId, setPendingVehicleId] = useState<string | null>(null);
+  const [pendingRescheduleKey, setPendingRescheduleKey] = useState<
+    string | null
+  >(null);
+  const [pendingScheduleDeleteKey, setPendingScheduleDeleteKey] = useState<
+    string | null
+  >(null);
+  const [pendingScheduleAddVehicleId, setPendingScheduleAddVehicleId] =
+    useState<string | null>(null);
+  const [isScheduleAddDialogOpen, setIsScheduleAddDialogOpen] =
+    useState(false);
+  const [scheduleAddDateDraft, setScheduleAddDateDraft] = useState("");
+  const [scheduleAddError, setScheduleAddError] = useState("");
+  const [pendingSchedulePeriodVehicleId, setPendingSchedulePeriodVehicleId] =
+    useState<string | null>(null);
+  const [scheduleDetailStatusDrafts, setScheduleDetailStatusDrafts] = useState<
+    Record<string, { status: VehicleWashStatus }>
+  >({});
+  const [pendingScheduleDetailStatusKey, setPendingScheduleDetailStatusKey] =
+    useState<string | null>(null);
+  const [postponementMemoTarget, setPostponementMemoTarget] = useState<{
+    vehicleId: string;
+    date: string;
+    source: "daily" | "detail";
+  } | null>(null);
+  const [postponementMemoDraft, setPostponementMemoDraft] = useState("");
+  const [postponementMemoError, setPostponementMemoError] = useState("");
+  const [isSavingPostponementMemo, setIsSavingPostponementMemo] =
+    useState(false);
+  const [scheduleDetailNotice, setScheduleDetailNotice] = useState("");
+  const [scheduleDetailNoticeType, setScheduleDetailNoticeType] = useState<
+    "success" | "error"
+  >("success");
   const [statusDrafts, setStatusDrafts] = useState<
-    Record<string, { status: VehicleWashStatus; memo: string }>
+    Record<string, { status: VehicleWashStatus }>
   >({});
   const [notice, setNotice] = useState("");
   const [noticeType, setNoticeType] = useState<"success" | "error">("success");
-  const guwolApartmentNames: string[] = APARTMENTS
-    .filter((apartment) => apartment.value.startsWith("구월동"))
-    .map((apartment) => apartment.value);
-  const selectedGuwolCount = guwolApartmentNames.filter((apartmentName) =>
-    selectedApartments.includes(apartmentName),
-  ).length;
-  const songdoApartmentNames: string[] = APARTMENTS
-    .filter((apartment) => apartment.value.startsWith("송도 그린워크"))
-    .map((apartment) => apartment.value);
-  const selectedSongdoCount = songdoApartmentNames.filter((apartmentName) =>
-    selectedApartments.includes(apartmentName),
-  ).length;
-
-  function toggleApartmentSelection(apartmentName: string) {
-    setSelectedApartments((current) =>
-      current.includes(apartmentName)
-        ? current.filter((name) => name !== apartmentName)
-        : [...current, apartmentName],
-    );
-  }
-
-  function toggleAllGuwolApartments() {
-    setSelectedApartments((current) =>
-        selectedGuwolCount === guwolApartmentNames.length
-          ? current.filter((name) => !guwolApartmentNames.includes(name))
-          : [...new Set([...current, ...guwolApartmentNames])],
-    );
-  }
-
-  function toggleAllSongdoApartments() {
-    setSelectedApartments((current) =>
-      selectedSongdoCount === songdoApartmentNames.length
-        ? current.filter((name) => !songdoApartmentNames.includes(name))
-        : [...new Set([...current, ...songdoApartmentNames])],
-    );
-  }
+  const selectedApartments =
+    selectedApartmentArea === "guwol"
+      ? GUWOL_APARTMENT_NAMES
+      : SONGDO_APARTMENT_NAMES;
+  const scheduleHorizonByVehicleId = useMemo(
+    () =>
+      new Map(
+        vehicleScheduleHorizons.map((horizon) => [
+          horizon.vehicleId,
+          horizon.throughDate,
+        ]),
+      ),
+    [vehicleScheduleHorizons],
+  );
 
   const scheduledVehicles = useMemo(
     () =>
@@ -3307,23 +5326,47 @@ function ScheduleManagement({
         .filter(
           (vehicle) =>
             selectedApartments.includes(vehicle.apartmentName) &&
-            isVehicleScheduledOnDate(vehicle, selectedDate),
+            isVehicleScheduledOnDate(
+              vehicle,
+              selectedDate,
+              vehicleWashReschedules,
+              scheduleHorizonByVehicleId.get(vehicle.id),
+              vehicleWashCancellations,
+              vehicleWashAdditions,
+            ),
         )
         .sort(
           (a, b) =>
             a.apartmentName.localeCompare(b.apartmentName) ||
             Number(a.apartmentBuilding) - Number(b.apartmentBuilding),
         ),
-    [selectedApartments, selectedDate, vehicles],
+    [
+      scheduleHorizonByVehicleId,
+      selectedApartments,
+      selectedDate,
+      vehicleWashAdditions,
+      vehicleWashCancellations,
+      vehicleWashReschedules,
+      vehicles,
+    ],
   );
   const completedIds = useMemo(
     () =>
       new Set(
-        vehicleWashRecords
-          .filter((record) => record.date === selectedDate)
-          .map((record) => record.vehicleId),
+        [
+          ...vehicleWashRecords
+            .filter((record) => record.date === selectedDate)
+            .map((record) => record.vehicleId),
+          ...vehiclePostponements
+            .filter(
+              (record) =>
+                record.date === selectedDate &&
+                record.status === "postponed_completed",
+            )
+            .map((record) => record.vehicleId),
+        ],
       ),
-    [selectedDate, vehicleWashRecords],
+    [selectedDate, vehiclePostponements, vehicleWashRecords],
   );
   const postponementsByVehicleId = useMemo(
     () =>
@@ -3333,6 +5376,15 @@ function ScheduleManagement({
           .map((record) => [record.vehicleId, record]),
       ),
     [selectedDate, vehiclePostponements],
+  );
+  const washMemosByVehicleId = useMemo(
+    () =>
+      new Map<string, VehicleWashMemo>(
+        vehicleWashMemos
+          .filter((record) => record.date === selectedDate)
+          .map((record) => [record.vehicleId, record]),
+      ),
+    [selectedDate, vehicleWashMemos],
   );
   const scheduledIds = useMemo(
     () => new Set(scheduledVehicles.map((vehicle) => vehicle.id)),
@@ -3381,33 +5433,233 @@ function ScheduleManagement({
     ...completedOutsideSchedule,
     ...postponedOutsideSchedule,
   ];
-  const scheduleApartmentGroups = [
-    {
-      label: "롯데",
-      apartmentNames: ["구월동 롯데"],
-      isSongdo: false,
-    },
-    {
-      label: "힐스테이트",
-      apartmentNames: ["구월동 힐스테이트"],
-      isSongdo: false,
-    },
-    {
-      label: "송도",
-      apartmentNames: songdoApartmentNames,
-      isSongdo: true,
-    },
-  ];
+  const scheduleApartmentGroups =
+    selectedApartmentArea === "guwol"
+      ? [
+          {
+            label: "롯데",
+            apartmentNames: ["구월동 롯데"],
+            isSongdo: false,
+          },
+          {
+            label: "힐스테이트",
+            apartmentNames: ["구월동 힐스테이트"],
+            isSongdo: false,
+          },
+        ]
+      : [
+          {
+            label: "송도",
+            apartmentNames: SONGDO_APARTMENT_NAMES,
+            isSongdo: true,
+          },
+        ];
   const completedScheduledCount = scheduledVehicles.filter((vehicle) =>
     completedIds.has(vehicle.id),
   ).length;
   const postponedScheduledCount = scheduledVehicles.filter((vehicle) =>
-    postponementsByVehicleId.has(vehicle.id),
+    postponementsByVehicleId.get(vehicle.id)?.status === "postponed",
   ).length;
   const remainingCount =
     scheduledVehicles.length -
     completedScheduledCount -
     postponedScheduledCount;
+  const calendarMonthDate = new Date(`${visibleCalendarMonth}-01T00:00:00`);
+  const calendarMonthYear = calendarMonthDate.getFullYear();
+  const calendarMonthIndex = calendarMonthDate.getMonth();
+  const calendarMonthDayCount = new Date(
+    calendarMonthYear,
+    calendarMonthIndex + 1,
+    0,
+  ).getDate();
+  const calendarStartOffset = (calendarMonthDate.getDay() + 6) % 7;
+  const calendarCellCount =
+    Math.ceil((calendarStartOffset + calendarMonthDayCount) / 7) * 7;
+  const calendarMonthLabel = new Intl.DateTimeFormat("ko-KR", {
+    year: "numeric",
+    month: "long",
+  }).format(calendarMonthDate);
+  const currentCalendarYear = new Date().getFullYear();
+  const earliestVehicleYear = vehicles.reduce((earliestYear, vehicle) => {
+    const startYear = Number(vehicle.startDate.slice(0, 4));
+    return Number.isInteger(startYear)
+      ? Math.min(earliestYear, startYear)
+      : earliestYear;
+  }, currentCalendarYear - 10);
+  const calendarYearOptions = Array.from(
+    {
+      length:
+        Math.max(currentCalendarYear + 10, calendarMonthYear) -
+        Math.min(earliestVehicleYear, calendarMonthYear) +
+        1,
+    },
+    (_, index) =>
+      Math.min(earliestVehicleYear, calendarMonthYear) + index,
+  );
+  const scheduleDetailVehicle = vehicles.find(
+    (vehicle) => vehicle.id === scheduleDetailVehicleId,
+  );
+  const scheduleDetailHorizon = scheduleDetailVehicle
+    ? vehicleScheduleHorizons.find(
+        (horizon) => horizon.vehicleId === scheduleDetailVehicle.id,
+      )
+    : undefined;
+  const scheduleDetailThroughDate =
+    scheduleDetailHorizon?.throughDate ?? "";
+  const scheduleDetailStartDate = scheduleDateRange.startDate;
+  const scheduleDetailEndDate = scheduleDateRange.endDate;
+  const isScheduleDateRangeDraftValid =
+    Boolean(scheduleDateRangeDraft.startDate) &&
+    Boolean(scheduleDateRangeDraft.endDate) &&
+    scheduleDateRangeDraft.startDate <= scheduleDateRangeDraft.endDate;
+  const todayDate = localDateString(new Date());
+  const scheduleDetailEntries =
+    scheduleDetailVehicle &&
+    scheduleDetailStartDate <= scheduleDetailEndDate
+    ? (() => {
+        const completedDates = new Set(
+          [
+            ...vehicleWashRecords
+              .filter(
+                (record) =>
+                  record.vehicleId === scheduleDetailVehicle.id &&
+                  record.date >= scheduleDetailStartDate &&
+                  record.date <= scheduleDetailEndDate,
+              )
+              .map((record) => record.date),
+            ...vehiclePostponements
+              .filter(
+                (record) =>
+                  record.vehicleId === scheduleDetailVehicle.id &&
+                  record.status === "postponed_completed" &&
+                  record.date >= scheduleDetailStartDate &&
+                  record.date <= scheduleDetailEndDate,
+              )
+              .map((record) => record.date),
+          ],
+        );
+        const postponements = vehiclePostponements.filter(
+          (record) =>
+            record.vehicleId === scheduleDetailVehicle.id &&
+            record.date >= scheduleDetailStartDate &&
+            record.date <= scheduleDetailEndDate,
+        );
+        const memos = vehicleWashMemos.filter(
+          (record) =>
+            record.vehicleId === scheduleDetailVehicle.id &&
+            record.date >= scheduleDetailStartDate &&
+            record.date <= scheduleDetailEndDate,
+        );
+        const reschedules = vehicleWashReschedules.filter(
+          (record) => record.vehicleId === scheduleDetailVehicle.id,
+        );
+        const cancellations = vehicleWashCancellations.filter(
+          (record) => record.vehicleId === scheduleDetailVehicle.id,
+        );
+        const additions = vehicleWashAdditions.filter(
+          (record) => record.vehicleId === scheduleDetailVehicle.id,
+        );
+        const postponementsByDate = new Map(
+          postponements.map((record) => [record.date, record]),
+        );
+        const memosByDate = new Map(
+          memos.map((record) => [record.date, record.memo]),
+        );
+        const dates = new Set([
+          ...completedDates,
+          ...postponementsByDate.keys(),
+          ...memosByDate.keys(),
+        ]);
+        const startTimestamp = new Date(
+          `${scheduleDetailStartDate}T00:00:00.000Z`,
+        ).getTime();
+        const endTimestamp = new Date(
+          `${scheduleDetailEndDate}T00:00:00.000Z`,
+        ).getTime();
+        for (
+          let timestamp = startTimestamp;
+          timestamp <= endTimestamp;
+          timestamp += 24 * 60 * 60 * 1000
+        ) {
+          const date = new Date(timestamp).toISOString().slice(0, 10);
+          if (
+            isVehicleScheduledOnDate(
+              scheduleDetailVehicle,
+              date,
+              reschedules,
+              scheduleDetailThroughDate,
+              cancellations,
+              additions,
+            )
+          ) {
+            dates.add(date);
+          }
+        }
+        return [...dates]
+          .sort()
+          .map((date) => {
+            const isScheduled = isVehicleScheduledOnDate(
+              scheduleDetailVehicle,
+              date,
+              reschedules,
+              scheduleDetailThroughDate,
+              cancellations,
+              additions,
+            );
+            const isCompleted = completedDates.has(date);
+            const postponement = postponementsByDate.get(date);
+            const reschedule = reschedules.find(
+              (record) => record.rescheduledDate === date,
+            );
+            const status: VehicleWashStatus =
+              postponement?.status === "postponed_completed"
+                ? "postponed_completed"
+                : isCompleted
+                  ? "completed"
+                  : postponement
+                    ? "postponed"
+                    : "scheduled";
+            const service =
+              isScheduled
+                ? serviceLabel(
+                    getVehicleWashServiceOnDate(
+                      scheduleDetailVehicle,
+                      date,
+                      reschedules,
+                      scheduleDetailThroughDate,
+                      cancellations,
+                      additions,
+                      vehicleWashServiceOverrides,
+                    ),
+                  )
+                : vehicleServiceLabel(scheduleDetailVehicle);
+            return {
+              canReschedule: isScheduled && !isCompleted,
+              date,
+              isCompleted,
+              isFocused: date === selectedDate,
+              isScheduled,
+              isToday: date === todayDate,
+              memo: memosByDate.get(date) ?? "",
+              postponement,
+              scheduledDate: reschedule?.scheduledDate ?? date,
+              service,
+              status,
+            };
+          });
+      })()
+    : [];
+  const scheduleDetailTimelineEntries = scheduleDetailEntries;
+
+  useEffect(() => {
+    if (scheduleDetailVehicleId) {
+      scheduleDetailFocusRef.current?.scrollIntoView({ block: "center" });
+    }
+  }, [
+    scheduleDateRange.endDate,
+    scheduleDateRange.startDate,
+    scheduleDetailVehicleId,
+  ]);
   const dailyCountLogs = logs
     .filter(
       (log) =>
@@ -3429,50 +5681,410 @@ function ScheduleManagement({
     );
   }
 
-  function shiftSelectedDate(days: number) {
-    const date = selectedDate
-      ? new Date(`${selectedDate}T00:00:00`)
-      : new Date();
-    date.setDate(date.getDate() + days);
-    setSelectedDate(localDateString(date));
+  function shiftCalendarMonth(months: number) {
+    const date = new Date(
+      calendarMonthYear,
+      calendarMonthIndex + months,
+      1,
+    );
+    setVisibleCalendarMonth(localDateString(date).slice(0, 7));
+  }
+
+  function changeCalendarYear(year: number) {
+    setVisibleCalendarMonth(
+      `${year}-${String(calendarMonthIndex + 1).padStart(2, "0")}`,
+    );
+  }
+
+  function changeCalendarMonth(month: number) {
+    setVisibleCalendarMonth(
+      `${calendarMonthYear}-${String(month).padStart(2, "0")}`,
+    );
+    setIsCalendarMonthPickerOpen(false);
+  }
+
+  function selectCalendarDay(day: number) {
+    setSelectedDate(
+      `${visibleCalendarMonth}-${String(day).padStart(2, "0")}`,
+    );
+  }
+
+  function applyScheduleDateRange(
+    event: React.FormEvent<HTMLFormElement>,
+  ) {
+    event.preventDefault();
+    if (!isScheduleDateRangeDraftValid) return;
+    setScheduleDateRange(scheduleDateRangeDraft);
+  }
+
+  function openScheduleAddDialog() {
+    if (
+      !scheduleDetailVehicle ||
+      !scheduleDetailVehicle.isActive
+    ) {
+      return;
+    }
+    setScheduleAddDateDraft("");
+    setScheduleAddError("");
+    setIsScheduleAddDialogOpen(true);
+  }
+
+  async function addWashSchedule(
+    event: React.FormEvent<HTMLFormElement>,
+  ) {
+    event.preventDefault();
+    if (!scheduleDetailVehicle || !scheduleDetailVehicle.isActive) return;
+    setPendingScheduleAddVehicleId(scheduleDetailVehicle.id);
+    setScheduleAddError("");
+    setScheduleDetailNotice("");
+    try {
+      const saved = await onVehicleScheduleAdd(
+        scheduleDetailVehicle.id,
+        scheduleAddDateDraft,
+      );
+      const nextRange = {
+        startDate:
+          scheduleDateRange.startDate > saved.date
+            ? saved.date
+            : scheduleDateRange.startDate,
+        endDate:
+          scheduleDateRange.endDate < saved.date
+            ? saved.date
+            : scheduleDateRange.endDate,
+      };
+      setScheduleDateRange(nextRange);
+      setScheduleDateRangeDraft(nextRange);
+      setSelectedDate(saved.date);
+      setVisibleCalendarMonth(saved.date.slice(0, 7));
+      setIsScheduleAddDialogOpen(false);
+      setScheduleDetailNotice(
+        `${formatScheduleDate(saved.date)}에 세차 일정을 추가했습니다.`,
+      );
+      setScheduleDetailNoticeType("success");
+    } catch (error) {
+      setScheduleAddError(
+        errorMessage(error, "세차 일정을 추가하지 못했습니다."),
+      );
+    } finally {
+      setPendingScheduleAddVehicleId(null);
+    }
+  }
+
+  async function extendSchedulePeriod() {
+    if (
+      !scheduleDetailVehicle ||
+      !scheduleDetailHorizon ||
+      !scheduleDetailVehicle.isActive ||
+      todayDate < scheduleDetailHorizon.throughDate
+    ) {
+      return;
+    }
+    setPendingSchedulePeriodVehicleId(scheduleDetailVehicle.id);
+    setScheduleDetailNotice("");
+    try {
+      const saved = await onVehicleSchedulePeriodExtend(
+        scheduleDetailVehicle.id,
+      );
+      const nextRange = {
+        startDate:
+          scheduleDateRange.startDate > saved.throughDate
+            ? saved.throughDate
+            : scheduleDateRange.startDate,
+        endDate: saved.throughDate,
+      };
+      setScheduleDateRange(nextRange);
+      setScheduleDateRangeDraft(nextRange);
+      setScheduleDetailNotice(
+        `다음 관리 주기 일정을 ${formatScheduleDate(saved.throughDate)}까지 추가했습니다.`,
+      );
+      setScheduleDetailNoticeType("success");
+    } catch (error) {
+      setScheduleDetailNotice(
+        errorMessage(error, "다음 관리 주기 일정을 추가하지 못했습니다."),
+      );
+      setScheduleDetailNoticeType("error");
+    } finally {
+      setPendingSchedulePeriodVehicleId(null);
+    }
+  }
+
+  async function saveScheduleReschedule(
+    entry: (typeof scheduleDetailEntries)[number],
+    rescheduledDate: string,
+  ) {
+    if (!scheduleDetailVehicle) return;
+    const draftKey = `${scheduleDetailVehicle.id}:${entry.scheduledDate}`;
+    if (rescheduledDate === entry.date) return;
+
+    setPendingRescheduleKey(draftKey);
+    setScheduleDetailNotice("");
+    try {
+      await onVehicleWashReschedule(
+        scheduleDetailVehicle.id,
+        entry.scheduledDate,
+        rescheduledDate,
+      );
+      if (entry.isFocused) {
+        setSelectedDate(rescheduledDate);
+        setVisibleCalendarMonth(rescheduledDate.slice(0, 7));
+        const includeRescheduledDate = (range: {
+          startDate: string;
+          endDate: string;
+        }) => ({
+          startDate:
+            range.startDate > rescheduledDate
+              ? rescheduledDate
+              : range.startDate,
+          endDate:
+            range.endDate < rescheduledDate ? rescheduledDate : range.endDate,
+        });
+        setScheduleDateRange(includeRescheduledDate);
+        setScheduleDateRangeDraft(includeRescheduledDate);
+      }
+      setScheduleDetailNotice(
+        rescheduledDate === entry.scheduledDate
+          ? "세차 일정을 원래 날짜로 되돌렸습니다."
+          : "세차 일정을 변경했습니다.",
+      );
+      setScheduleDetailNoticeType("success");
+    } catch (error) {
+      setScheduleDetailNotice(
+        errorMessage(error, "세차 일정을 변경하지 못했습니다."),
+      );
+      setScheduleDetailNoticeType("error");
+    } finally {
+      setPendingRescheduleKey(null);
+    }
+  }
+
+  async function deleteScheduleEntry(
+    entry: (typeof scheduleDetailEntries)[number],
+  ) {
+    if (!scheduleDetailVehicle) return;
+    if (
+      !window.confirm(
+        `${formatScheduleDate(entry.date)} 세차 일정을 삭제할까요? 삭제된 정기 일정은 다시 표시되지 않습니다.`,
+      )
+    ) {
+      return;
+    }
+    const deleteKey = `${scheduleDetailVehicle.id}:${entry.scheduledDate}`;
+    setPendingScheduleDeleteKey(deleteKey);
+    setScheduleDetailNotice("");
+    try {
+      await onVehicleScheduleCancel(
+        scheduleDetailVehicle.id,
+        entry.scheduledDate,
+      );
+      setScheduleDetailNotice("세차 일정을 삭제했습니다.");
+      setScheduleDetailNoticeType("success");
+    } catch (error) {
+      setScheduleDetailNotice(
+        errorMessage(error, "세차 일정을 삭제하지 못했습니다."),
+      );
+      setScheduleDetailNoticeType("error");
+    } finally {
+      setPendingScheduleDeleteKey(null);
+    }
+  }
+
+  async function saveScheduleDetailStatus(
+    entry: (typeof scheduleDetailEntries)[number],
+    status: VehicleWashStatus,
+    memo?: string,
+  ) {
+    if (!scheduleDetailVehicle) return;
+    const statusKey = `${scheduleDetailVehicle.id}:${entry.date}`;
+    setPendingScheduleDetailStatusKey(statusKey);
+    setScheduleDetailNotice("");
+    try {
+      await onVehicleWashStatusChange(
+        scheduleDetailVehicle.id,
+        entry.date,
+        status,
+        memo,
+      );
+      setScheduleDetailStatusDrafts((current) => {
+        const next = { ...current };
+        delete next[statusKey];
+        return next;
+      });
+      setScheduleDetailNotice(
+        `${vehicleWashStatusLabel(status)} 상태로 변경했습니다.`,
+      );
+      setScheduleDetailNoticeType("success");
+    } catch (error) {
+      setScheduleDetailStatusDrafts((current) => {
+        const next = { ...current };
+        delete next[statusKey];
+        return next;
+      });
+      setScheduleDetailNotice(
+        errorMessage(error, "세차 상태를 저장하지 못했습니다."),
+      );
+      setScheduleDetailNoticeType("error");
+    } finally {
+      setPendingScheduleDetailStatusKey(null);
+    }
+  }
+
+  function selectScheduleDetailStatus(
+    entry: (typeof scheduleDetailEntries)[number],
+    status: VehicleWashStatus,
+  ) {
+    if (!scheduleDetailVehicle) return;
+    if (status === "postponed") {
+      openPostponementMemo(
+        scheduleDetailVehicle.id,
+        entry.date,
+        "detail",
+        currentScheduleDetailStatus(entry),
+        entry.memo,
+      );
+      return;
+    }
+    const statusKey = `${scheduleDetailVehicle.id}:${entry.date}`;
+    setScheduleDetailStatusDrafts((current) => ({
+      ...current,
+      [statusKey]: { status },
+    }));
+    void saveScheduleDetailStatus(entry, status);
+  }
+
+  function renderScheduleDetailEntry(
+    entry: (typeof scheduleDetailEntries)[number],
+  ) {
+    if (!scheduleDetailVehicle) return null;
+    const statusKey = `${scheduleDetailVehicle.id}:${entry.date}`;
+    const statusDraft = scheduleDetailStatusDrafts[statusKey];
+    const currentStatus: VehicleWashStatus =
+      statusDraft?.status ??
+      entry.status;
+    const draftKey = `${scheduleDetailVehicle.id}:${entry.scheduledDate}`;
+    const isSaving = pendingRescheduleKey === draftKey;
+    const isDeleting = pendingScheduleDeleteKey === draftKey;
+    const postponementMemo =
+      (currentStatus === "postponed" ||
+        currentStatus === "postponed_completed")
+        ? entry.memo
+        : "";
+    return (
+      <div
+        className={`schedule-detail-entry${entry.isToday ? " schedule-detail-entry-today" : ""}`}
+        key={entry.date}
+      >
+        {entry.canReschedule ? (
+          <div className="schedule-detail-entry-select schedule-detail-entry-date-edit">
+            <label>
+              <span className="visually-hidden">세차 날짜 변경</span>
+              <input
+                aria-label={`${formatScheduleDate(entry.date)} 세차 날짜 변경`}
+                className={`schedule-detail-entry-date${entry.isFocused ? " schedule-detail-entry-date-selected" : ""}`}
+                disabled={pendingRescheduleKey !== null}
+                onChange={(event) =>
+                  void saveScheduleReschedule(entry, event.target.value)
+                }
+                type="date"
+                value={entry.date}
+              />
+            </label>
+            <span className="schedule-detail-entry-service">{entry.service}</span>
+          </div>
+        ) : (
+          <button
+            aria-label={`${formatScheduleDate(entry.date)} ${entry.service}, 날짜 선택`}
+            aria-current={entry.isFocused ? "date" : undefined}
+            className="schedule-detail-entry-select"
+            onClick={() => {
+              setSelectedDate(entry.date);
+              setVisibleCalendarMonth(entry.date.slice(0, 7));
+              setScheduleDetailVehicleId(null);
+            }}
+            ref={entry.isFocused ? scheduleDetailFocusRef : undefined}
+            type="button"
+          >
+            <span
+              className={`schedule-detail-entry-date${entry.isFocused ? " schedule-detail-entry-date-selected" : ""}`}
+            >
+              {formatScheduleDate(entry.date)}
+            </span>
+            <span className="schedule-detail-entry-service">{entry.service}</span>
+          </button>
+        )}
+        <div className="schedule-detail-entry-controls">
+          <div className="schedule-detail-entry-status-control">
+            <select
+              aria-label={`${formatScheduleDate(entry.date)} 세차 상태`}
+              className={`schedule-detail-entry-status-select schedule-detail-status-select-${currentStatus}`}
+              disabled={pendingScheduleDetailStatusKey !== null}
+              title={postponementMemo || undefined}
+              onChange={(event) => {
+                if (isVehicleWashStatus(event.target.value)) {
+                  selectScheduleDetailStatus(entry, event.target.value);
+                }
+              }}
+              value={
+                currentStatus === "postponed_completed"
+                  ? "completed"
+                  : currentStatus
+              }
+            >
+              <option value="scheduled">세차 예정</option>
+              <option
+                disabled={
+                  entry.date > todayDate &&
+                  currentStatus !== "completed" &&
+                  currentStatus !== "postponed_completed"
+                }
+                value="completed"
+              >
+                세차 완료
+              </option>
+              <option value="postponed">일정 연기</option>
+            </select>
+          </div>
+          {entry.canReschedule && (
+            <button
+              aria-label={`${formatScheduleDate(entry.date)} 세차 일정 삭제`}
+              className="schedule-detail-entry-delete"
+              disabled={isDeleting || isSaving}
+              onClick={() => void deleteScheduleEntry(entry)}
+              type="button"
+            >
+              {isDeleting ? "삭제 중..." : "삭제"}
+            </button>
+          )}
+        </div>
+      </div>
+    );
   }
 
   async function saveVehicleWashStatus(
     vehicleId: string,
+    date: string,
     status: VehicleWashStatus,
-    memo: string,
+    memo?: string,
   ) {
-    const statusKey = `${selectedDate}:${vehicleId}`;
+    const statusKey = `${date}:${vehicleId}`;
     setPendingVehicleId(vehicleId);
     setNotice("");
     try {
-      await onVehicleWashStatusChange(
-        vehicleId,
-        selectedDate,
-        status,
-        memo,
-      );
+      await onVehicleWashStatusChange(vehicleId, date, status, memo);
       setStatusDrafts((current) => {
         const next = { ...current };
         delete next[statusKey];
         return next;
       });
       setNotice(
-        status === "completed"
-          ? "세차 완료로 기록했습니다."
-          : status === "scheduled"
-            ? "세차 예정 상태로 변경했습니다."
-            : "연기 상태를 저장했습니다.",
+        `${vehicleWashStatusLabel(status)} 상태로 변경했습니다.`,
       );
       setNoticeType("success");
     } catch (error) {
-      if (status !== "postponed-other") {
-        setStatusDrafts((current) => {
-          const next = { ...current };
-          delete next[statusKey];
-          return next;
-        });
-      }
+      setStatusDrafts((current) => {
+        const next = { ...current };
+        delete next[statusKey];
+        return next;
+      });
       setNotice(errorMessage(error, "세차 상태를 저장하지 못했습니다."));
       setNoticeType("error");
     } finally {
@@ -3480,126 +6092,205 @@ function ScheduleManagement({
     }
   }
 
+  function currentScheduleDetailStatus(
+    entry: (typeof scheduleDetailEntries)[number],
+  ): VehicleWashStatus {
+    const statusKey = `${scheduleDetailVehicle?.id}:${entry.date}`;
+    return scheduleDetailStatusDrafts[statusKey]?.status ?? entry.status;
+  }
+
+  function openPostponementMemo(
+    vehicleId: string,
+    date: string,
+    source: "daily" | "detail",
+    currentStatus: VehicleWashStatus,
+    existingMemo: string,
+  ) {
+    setPostponementMemoTarget({ vehicleId, date, source });
+    setPostponementMemoDraft(
+      currentStatus === "postponed" ||
+          currentStatus === "postponed_completed"
+        ? existingMemo
+        : "",
+    );
+    setPostponementMemoError("");
+  }
+
+  async function savePostponementMemo() {
+    if (!postponementMemoTarget) return;
+    const { date, source, vehicleId } = postponementMemoTarget;
+    const statusKey =
+      source === "detail" ? `${vehicleId}:${date}` : `${date}:${vehicleId}`;
+    setIsSavingPostponementMemo(true);
+    setPostponementMemoError("");
+    try {
+      await onVehicleWashStatusChange(
+        vehicleId,
+        date,
+        "postponed",
+        postponementMemoDraft,
+      );
+      if (source === "detail") {
+        setScheduleDetailStatusDrafts((current) => {
+          const next = { ...current };
+          delete next[statusKey];
+          return next;
+        });
+        setScheduleDetailNotice(
+          `${vehicleWashStatusLabel("postponed")} 상태로 변경했습니다.`,
+        );
+        setScheduleDetailNoticeType("success");
+      } else {
+        setStatusDrafts((current) => {
+          const next = { ...current };
+          delete next[statusKey];
+          return next;
+        });
+        setNotice(
+          `${vehicleWashStatusLabel("postponed")} 상태로 변경했습니다.`,
+        );
+        setNoticeType("success");
+      }
+      setPostponementMemoTarget(null);
+    } catch (error) {
+      setPostponementMemoError(
+        errorMessage(error, "일정 연기 메모를 저장하지 못했습니다."),
+      );
+    } finally {
+      setIsSavingPostponementMemo(false);
+    }
+  }
+
   function selectVehicleWashStatus(
     vehicleId: string,
     status: VehicleWashStatus,
+    currentStatus: VehicleWashStatus,
   ) {
-    if (status === "postponed-other") {
-      const statusKey = `${selectedDate}:${vehicleId}`;
-      const existingMemo =
-        statusDrafts[statusKey]?.memo ??
-        postponementsByVehicleId.get(vehicleId)?.memo ??
-        "";
-      setStatusDrafts((current) => ({
-        ...current,
-        [statusKey]: { status, memo: existingMemo },
-      }));
+    if (status === "postponed") {
+      openPostponementMemo(
+        vehicleId,
+        selectedDate,
+        "daily",
+        currentStatus,
+        washMemosByVehicleId.get(vehicleId)?.memo ?? "",
+      );
       return;
     }
     const statusKey = `${selectedDate}:${vehicleId}`;
     setStatusDrafts((current) => ({
       ...current,
-      [statusKey]: { status, memo: "" },
+      [statusKey]: { status },
     }));
-    void saveVehicleWashStatus(vehicleId, status, "");
+    void saveVehicleWashStatus(vehicleId, selectedDate, status);
   }
 
-  function updatePostponementMemo(vehicleId: string, memo: string) {
-    const statusKey = `${selectedDate}:${vehicleId}`;
-    setStatusDrafts((current) => ({
-      ...current,
-      [statusKey]: { status: "postponed-other", memo },
-    }));
+  function closePostponementMemo() {
+    if (!isSavingPostponementMemo) {
+      setPostponementMemoTarget(null);
+      setPostponementMemoError("");
+    }
   }
 
   function renderScheduleVehicle(vehicle: Vehicle) {
     const isCompleted = completedIds.has(vehicle.id);
     const isScheduled = scheduledIds.has(vehicle.id);
+    const scheduleService = isScheduled
+      ? getVehicleWashServiceOnDate(
+          vehicle,
+          selectedDate,
+          vehicleWashReschedules,
+          scheduleHorizonByVehicleId.get(vehicle.id),
+          vehicleWashCancellations,
+          vehicleWashAdditions,
+          vehicleWashServiceOverrides,
+        )
+      : null;
     const isPending = pendingVehicleId === vehicle.id;
     const postponement = postponementsByVehicleId.get(vehicle.id);
     const statusKey = `${selectedDate}:${vehicle.id}`;
     const statusDraft = statusDrafts[statusKey];
-    const currentStatus =
+    const savedMemo = washMemosByVehicleId.get(vehicle.id)?.memo ?? "";
+    const currentStatus: VehicleWashStatus =
       statusDraft?.status ??
-      (isCompleted ? "completed" : postponement?.status ?? "scheduled");
-    const postponementMemo =
-      statusDraft?.memo ?? postponement?.memo ?? "";
+      (postponement?.status === "postponed_completed"
+        ? "postponed_completed"
+        : isCompleted
+          ? "completed"
+          : postponement?.status ?? "scheduled");
     return (
       <article className="vehicle-row schedule-vehicle-row" key={vehicle.id}>
-        <span className="vehicle-row-icon">
-          <Icon name="car" size={17} />
-        </span>
-        <span className="vehicle-main">
-          <strong>
-            {vehicle.plate} · {vehicle.model}
-            {vehicle.color ? ` · ${vehicle.color}` : ""}
-          </strong>
-          <span>
-            <strong className="schedule-vehicle-building">
-              {vehicle.apartmentBuilding}동
-            </strong>
-            {vehicle.parkingFloor ? ` · ${vehicle.parkingFloor}` : ""}
-            {" · "}
-            {isScheduled &&
-            vehicle.service === "inside-out" &&
-            vehicle.interiorWashesPerPeriod !== null
-              ? isInteriorWashScheduledOnDate(vehicle, selectedDate)
-                ? serviceLabel("inside-out")
-                : serviceLabel("standard")
-              : vehicleServiceLabel(vehicle)}
+        <button
+          aria-label={`${vehicle.plate} 차량 정보 수정`}
+          className="schedule-vehicle-open"
+          onClick={() => onVehicleEdit(vehicle)}
+          type="button"
+        >
+          <span className="vehicle-row-icon">
+            <Icon name="car" size={17} />
           </span>
-        </span>
+          <span className="vehicle-main">
+            <span className="schedule-vehicle-primary-line">
+              <strong>
+                {vehicle.plate} · {vehicle.model}
+                {vehicle.color ? ` · ${vehicle.color}` : ""}
+              </strong>
+              {scheduleService && (
+                <span
+                  className={`schedule-vehicle-service-type schedule-vehicle-service-${scheduleService}`}
+                >
+                  {serviceLabel(scheduleService)}
+                </span>
+              )}
+            </span>
+            <span>
+              <strong className="schedule-vehicle-building">
+                {vehicle.apartmentBuilding}동
+              </strong>
+              {vehicle.parkingFloor ? ` · ${vehicle.parkingFloor}` : ""}
+              {" · "}
+              {vehicleSizeLabel(vehicle.vehicleSize)}
+            </span>
+          </span>
+        </button>
         <select
           aria-label={`${vehicle.plate} 세차 상태`}
-          className="schedule-vehicle-status-select"
+          className={`schedule-vehicle-status-select schedule-vehicle-status-${currentStatus}`}
           disabled={isPending || !selectedDate}
+          title={
+            (currentStatus === "postponed" ||
+              currentStatus === "postponed_completed") &&
+            savedMemo
+              ? savedMemo
+              : undefined
+          }
           onChange={(event) => {
             if (isVehicleWashStatus(event.target.value)) {
-              selectVehicleWashStatus(vehicle.id, event.target.value);
+              selectVehicleWashStatus(
+                vehicle.id,
+                event.target.value,
+                currentStatus,
+              );
             }
           }}
-          value={currentStatus}
+          value={
+            currentStatus === "postponed_completed"
+              ? "completed"
+              : currentStatus
+          }
         >
           <option value="scheduled">세차 예정</option>
           <option
-            disabled={isFutureDate && currentStatus !== "completed"}
+            disabled={
+              isFutureDate &&
+              currentStatus !== "completed" &&
+              currentStatus !== "postponed_completed"
+            }
             value="completed"
           >
             세차 완료
           </option>
-          <option value="postponed-tomorrow">내일로 연기</option>
-          <option value="postponed-next-week">다음주로 연기</option>
-          <option value="postponed-other">그외 연기</option>
+          <option value="postponed">일정 연기</option>
         </select>
-        {currentStatus === "postponed-other" && (
-          <div className="schedule-postponement-editor">
-            <textarea
-              aria-label={`${vehicle.plate} 연기 메모`}
-              disabled={isPending}
-              maxLength={5000}
-              onChange={(event) =>
-                updatePostponementMemo(vehicle.id, event.target.value)
-              }
-              placeholder="연기 사유나 일정을 입력해 주세요."
-              rows={3}
-              value={postponementMemo}
-            />
-            <button
-              className="schedule-postponement-save"
-              disabled={isPending || !postponementMemo.trim()}
-              onClick={() =>
-                void saveVehicleWashStatus(
-                  vehicle.id,
-                  "postponed-other",
-                  postponementMemo,
-                )
-              }
-              type="button"
-            >
-              {isPending ? "저장 중" : "메모 저장"}
-            </button>
-          </div>
-        )}
       </article>
     );
   }
@@ -3612,110 +6303,167 @@ function ScheduleManagement({
           <h1>세차 일정</h1>
           <p>날짜별 세차 예정 차량과 완료 상태를 확인하세요.</p>
         </div>
-        <div className="schedule-date-navigation">
-          <button
-            aria-label="이전 날짜"
-            className="schedule-date-step-button schedule-date-step-button-previous"
-            onClick={() => shiftSelectedDate(-1)}
-            title="이전 날짜"
-            type="button"
-          >
-            <Icon name="chevron" size={18} />
-          </button>
-          <label className="field schedule-date-field">
-            <span className="field-label">날짜 선택</span>
-            <input
-              aria-label="세차 일정 날짜 선택"
-              type="date"
-              value={selectedDate}
-              onChange={(event) => setSelectedDate(event.target.value)}
-            />
-          </label>
-          <button
-            aria-label="다음 날짜"
-            className="schedule-date-step-button"
-            onClick={() => shiftSelectedDate(1)}
-            title="다음 날짜"
-            type="button"
-          >
-            <Icon name="chevron" size={18} />
-          </button>
-        </div>
       </div>
 
-      <fieldset className="schedule-apartment-filter">
-        <legend className="field-label">아파트 선택</legend>
-        <div className="schedule-apartment-groups">
-          <section className="schedule-apartment-family">
-            <div className="schedule-apartment-family-heading">
-              <h3>구월동</h3>
-              <label
-                className={`schedule-apartment-option schedule-apartment-group ${selectedGuwolCount === guwolApartmentNames.length ? "schedule-apartment-option-selected" : ""}`}
+      <div className="schedule-controls">
+        <section aria-label="세차 일정 날짜 선택" className="schedule-calendar">
+          <div className="schedule-calendar-heading">
+            <div className="schedule-calendar-month-picker">
+              <button
+                aria-expanded={isCalendarMonthPickerOpen}
+                aria-label={`연도와 월 선택: ${calendarMonthLabel}`}
+                className="schedule-calendar-month-label"
+                onClick={() =>
+                  setIsCalendarMonthPickerOpen((isOpen) => !isOpen)
+                }
+                type="button"
               >
-                <input
-                  aria-label="구월동 전체 선택"
-                  checked={selectedGuwolCount === guwolApartmentNames.length}
-                  onChange={toggleAllGuwolApartments}
-                  type="checkbox"
-                />
-                <span>전체 선택</span>
-                <small>{selectedGuwolCount}/2</small>
-              </label>
-            </div>
-            <div className="schedule-apartment-options">
-              {APARTMENTS.filter((apartment) =>
-                guwolApartmentNames.includes(apartment.value),
-              ).map((apartment) => (
-                <label
-                  className={`schedule-apartment-option ${selectedApartments.includes(apartment.value) ? "schedule-apartment-option-selected" : ""}`}
-                  key={apartment.value}
+                <strong>{calendarMonthLabel}</strong>
+                <Icon name="chevron" size={13} />
+              </button>
+              {isCalendarMonthPickerOpen && (
+                <div
+                  aria-label="연도와 월 선택"
+                  className="schedule-calendar-month-picker-menu"
+                  role="group"
                 >
-                  <input
-                    checked={selectedApartments.includes(apartment.value)}
-                    onChange={() => toggleApartmentSelection(apartment.value)}
-                    type="checkbox"
-                  />
-                  <span>{apartment.value.replace("구월동 ", "")}</span>
-                </label>
-              ))}
+                  <label>
+                    <span>연도</span>
+                    <select
+                      aria-label="달력 연도"
+                      onChange={(event) =>
+                        changeCalendarYear(Number(event.target.value))
+                      }
+                      value={calendarMonthYear}
+                    >
+                      {calendarYearOptions.map((year) => (
+                        <option key={year} value={year}>
+                          {year}년
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    <span>월</span>
+                    <select
+                      aria-label="달력 월"
+                      onChange={(event) =>
+                        changeCalendarMonth(Number(event.target.value))
+                      }
+                      value={calendarMonthIndex + 1}
+                    >
+                      {Array.from({ length: 12 }, (_, index) => (
+                        <option key={index + 1} value={index + 1}>
+                          {index + 1}월
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <button
+                    className="schedule-calendar-picker-close"
+                    onClick={() => setIsCalendarMonthPickerOpen(false)}
+                    type="button"
+                  >
+                    닫기
+                  </button>
+                </div>
+              )}
             </div>
-          </section>
-          <section className="schedule-apartment-family">
-            <div className="schedule-apartment-family-heading">
-              <h3>송도</h3>
-              <label
-                className={`schedule-apartment-option schedule-apartment-group ${selectedSongdoCount === songdoApartmentNames.length ? "schedule-apartment-option-selected" : ""}`}
+            <div className="schedule-calendar-month-navigation">
+              <button
+                aria-label="이전 달"
+                className="schedule-calendar-month-button schedule-calendar-previous"
+                onClick={() => shiftCalendarMonth(-1)}
+                type="button"
               >
-                <input
-                  aria-label="송도 1·2·3차 전체 선택"
-                  checked={selectedSongdoCount === songdoApartmentNames.length}
-                  onChange={toggleAllSongdoApartments}
-                  type="checkbox"
-                />
-                <span>전체 선택</span>
-                <small>{selectedSongdoCount}/3</small>
-              </label>
+                <Icon name="chevron" size={16} />
+              </button>
+              <button
+                aria-label="다음 달"
+                className="schedule-calendar-month-button"
+                onClick={() => shiftCalendarMonth(1)}
+                type="button"
+              >
+                <Icon name="chevron" size={16} />
+              </button>
             </div>
-            <div className="schedule-apartment-options">
-              {APARTMENTS.filter((apartment) =>
-                songdoApartmentNames.includes(apartment.value),
-              ).map((apartment) => (
-                <label
-                  className={`schedule-apartment-option ${selectedApartments.includes(apartment.value) ? "schedule-apartment-option-selected" : ""}`}
-                  key={apartment.value}
-                >
-                  <input
-                    checked={selectedApartments.includes(apartment.value)}
-                    onChange={() => toggleApartmentSelection(apartment.value)}
-                    type="checkbox"
+          </div>
+          <div className="schedule-calendar-weekdays" aria-hidden="true">
+            {WEEKDAYS.map((weekday) => (
+              <span key={weekday.short}>{weekday.short}</span>
+            ))}
+          </div>
+          <div className="schedule-calendar-days">
+            {Array.from({ length: calendarCellCount }, (_, index) => {
+              const day = index - calendarStartOffset + 1;
+              if (day < 1 || day > calendarMonthDayCount) {
+                return (
+                  <span
+                    aria-hidden="true"
+                    className="schedule-calendar-empty-day"
+                    key={`empty-${index}`}
                   />
-                  <span>{apartment.value.replace("송도 그린워크 ", "")}</span>
-                </label>
-              ))}
-            </div>
-          </section>
-        </div>
-      </fieldset>
+                );
+              }
+
+              const date = `${visibleCalendarMonth}-${String(day).padStart(2, "0")}`;
+              const isSelected = date === selectedDate;
+              const isToday = date === localDateString(new Date());
+              return (
+                <button
+                  aria-label={`${calendarMonthYear}년 ${calendarMonthIndex + 1}월 ${day}일`}
+                  aria-pressed={isSelected}
+                  className={`schedule-calendar-day${isSelected ? " schedule-calendar-day-selected" : ""}${isToday ? " schedule-calendar-day-today" : ""}`}
+                  key={date}
+                  onClick={() => selectCalendarDay(day)}
+                  type="button"
+                >
+                  {day}
+                </button>
+              );
+            })}
+          </div>
+          <div className="schedule-calendar-selected-date">
+            <span>{formatDate(selectedDate)}</span>
+          </div>
+        </section>
+
+        <fieldset className="schedule-apartment-filter">
+          <legend className="field-label">아파트 선택</legend>
+          <div
+            aria-label="아파트 권역"
+            className="schedule-apartment-area-options"
+            role="radiogroup"
+          >
+            <label
+              className={`schedule-apartment-area-option ${selectedApartmentArea === "guwol" ? "schedule-apartment-area-option-selected" : ""}`}
+            >
+              <input
+                checked={selectedApartmentArea === "guwol"}
+                name="schedule-apartment-area"
+                onChange={() => setSelectedApartmentArea("guwol")}
+                type="radio"
+                value="guwol"
+              />
+              <span>구월동</span>
+              <small>롯데 · 힐스테이트</small>
+            </label>
+            <label
+              className={`schedule-apartment-area-option ${selectedApartmentArea === "songdo" ? "schedule-apartment-area-option-selected" : ""}`}
+            >
+              <input
+                checked={selectedApartmentArea === "songdo"}
+                name="schedule-apartment-area"
+                onChange={() => setSelectedApartmentArea("songdo")}
+                type="radio"
+                value="songdo"
+              />
+              <span>송도</span>
+              <small>1차 · 2차 · 3차</small>
+            </label>
+          </div>
+        </fieldset>
+      </div>
 
       {notice && (
         <div className={`notice notice-${noticeType}`} role="status">
@@ -3754,12 +6502,13 @@ function ScheduleManagement({
           <span className="recent-count">{vehiclesToDisplay.length}대</span>
         </div>
         {vehiclesToDisplay.length ? (
-          <div className="schedule-apartment-results">
+          <div
+            className={`schedule-apartment-results ${selectedApartmentArea === "guwol" ? "schedule-apartment-results-guwol" : "schedule-apartment-results-songdo"}`}
+          >
             {scheduleApartmentGroups.map((group) => {
               const groupVehicles = vehiclesToDisplay.filter((vehicle) =>
                 group.apartmentNames.includes(vehicle.apartmentName),
               );
-              if (!groupVehicles.length) return null;
               return (
                 <section
                   className="schedule-apartment-result-group"
@@ -3777,7 +6526,6 @@ function ScheduleManagement({
                             vehicle.apartmentName === apartmentName,
                         ),
                       );
-                      if (!stageVehicles.length) return null;
                       return (
                         <section
                           className="schedule-songdo-stage"
@@ -3787,15 +6535,27 @@ function ScheduleManagement({
                             {apartmentName.replace("송도 그린워크 ", "")}
                           </h4>
                           <div className="vehicle-list schedule-vehicle-list">
-                            {stageVehicles.map(renderScheduleVehicle)}
+                            {stageVehicles.length ? (
+                              stageVehicles.map(renderScheduleVehicle)
+                            ) : (
+                              <p className="schedule-stage-empty">
+                                이 날짜의 차량이 없습니다.
+                              </p>
+                            )}
                           </div>
                         </section>
                       );
                     })
                   ) : (
                     <div className="vehicle-list schedule-vehicle-list">
-                      {sortVehiclesByBuilding(groupVehicles).map(
-                        renderScheduleVehicle,
+                      {groupVehicles.length ? (
+                        sortVehiclesByBuilding(groupVehicles).map(
+                          renderScheduleVehicle,
+                        )
+                      ) : (
+                        <p className="schedule-stage-empty">
+                          이 날짜의 차량이 없습니다.
+                        </p>
                       )}
                     </div>
                   )}
@@ -3849,6 +6609,410 @@ function ScheduleManagement({
           </div>
         )}
       </section>
+
+      {scheduleDetailVehicle && (
+        <div
+          className="vehicle-summary-backdrop schedule-detail-backdrop"
+          onClick={() => setScheduleDetailVehicleId(null)}
+        >
+          <section
+            aria-labelledby="schedule-detail-title"
+            aria-modal="true"
+            className="vehicle-summary-dialog schedule-detail-dialog"
+            onClick={(event) => event.stopPropagation()}
+            role="dialog"
+          >
+            <header className="vehicle-summary-header">
+              <div>
+                <span className="eyebrow">
+                  <span className="eyebrow-dot" /> 차량 일정
+                </span>
+                <h2 id="schedule-detail-title">
+                  {scheduleDetailVehicle.plate} 세차 일정
+                </h2>
+                <p>
+                  {scheduleDetailVehicle.model}
+                  {scheduleDetailVehicle.color
+                    ? ` · ${scheduleDetailVehicle.color}`
+                    : ""}
+                  {" · "}
+                  {scheduleDetailVehicle.apartmentName}{" "}
+                  {scheduleDetailVehicle.apartmentBuilding}동
+                </p>
+              </div>
+              <button
+                aria-label="차량 일정 닫기"
+                className="vehicle-summary-close"
+                onClick={() => setScheduleDetailVehicleId(null)}
+                type="button"
+              >
+                ×
+              </button>
+            </header>
+            <div
+              className={`vehicle-summary-content schedule-detail-content${scheduleDetailNotice ? " schedule-detail-content-notice" : ""}`}
+            >
+              <section className="schedule-detail-overview">
+                <h3>정기 세차 정보</h3>
+                <dl>
+                  <div>
+                    <dt>세차 주기</dt>
+                    <dd>
+                      {washFrequencyLabel(scheduleDetailVehicle.washFrequency)}
+                      {scheduleDetailVehicle.washFrequency === "monthly"
+                        ? " · 매월"
+                        : scheduleDetailVehicle.weekdays.length
+                          ? ` · ${scheduleDetailVehicle.weekdays.join(", ")}요일`
+                          : ""}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>첫 세차 예정일</dt>
+                    <dd>{formatScheduleDate(scheduleDetailVehicle.startDate)}</dd>
+                  </div>
+                  <div>
+                    <dt>관리 주기</dt>
+                    <dd>
+                      {managementPeriodLabel(
+                        scheduleDetailVehicle.managementPeriod,
+                      )}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>진행 상태</dt>
+                    <dd>
+                      {scheduleDetailVehicle.isActive ? "세차 진행" : "세차 중단"}
+                    </dd>
+                  </div>
+                </dl>
+              </section>
+
+              {scheduleDetailNotice && (
+                <div
+                  className={`notice notice-${scheduleDetailNoticeType}`}
+                  role={
+                    scheduleDetailNoticeType === "error" ? "alert" : "status"
+                  }
+                >
+                  <span className="notice-icon">
+                    <Icon
+                      name={
+                        scheduleDetailNoticeType === "success"
+                          ? "check"
+                          : "bell"
+                      }
+                      size={16}
+                    />
+                  </span>
+                  {scheduleDetailNotice}
+                  <button
+                    aria-label="알림 닫기"
+                    onClick={() => setScheduleDetailNotice("")}
+                    type="button"
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
+
+              <section className="schedule-detail-timeline">
+                <div className="schedule-detail-timeline-heading">
+                  <div>
+                    <h3>전체 세차 일정</h3>
+                    <p>
+                      선택한 기간의 세차 일정 · 미완료 일정은 날짜 변경 가능
+                    </p>
+                  </div>
+                  <span>{scheduleDetailTimelineEntries.length}건</span>
+                </div>
+                <form
+                  className="schedule-detail-date-search"
+                  onSubmit={applyScheduleDateRange}
+                >
+                  <label>
+                    <span>시작일</span>
+                    <input
+                      aria-label="세차 일정 시작일"
+                      onChange={(event) =>
+                        setScheduleDateRangeDraft((current) => ({
+                          ...current,
+                          startDate: event.target.value,
+                        }))
+                      }
+                      required
+                      type="date"
+                      value={scheduleDateRangeDraft.startDate}
+                    />
+                  </label>
+                  <label>
+                    <span>종료일</span>
+                    <input
+                      aria-label="세차 일정 종료일"
+                      onChange={(event) =>
+                        setScheduleDateRangeDraft((current) => ({
+                          ...current,
+                          endDate: event.target.value,
+                        }))
+                      }
+                      required
+                      type="date"
+                      value={scheduleDateRangeDraft.endDate}
+                    />
+                  </label>
+                  <button
+                    disabled={
+                      !isScheduleDateRangeDraftValid ||
+                      (scheduleDateRangeDraft.startDate ===
+                        scheduleDateRange.startDate &&
+                        scheduleDateRangeDraft.endDate ===
+                          scheduleDateRange.endDate)
+                    }
+                    type="submit"
+                  >
+                    조회
+                  </button>
+                  {!isScheduleDateRangeDraftValid && (
+                    <small className="schedule-detail-date-search-error">
+                      시작일은 종료일보다 늦을 수 없습니다.
+                    </small>
+                  )}
+                </form>
+                {scheduleDetailHorizon && (
+                  <div className="schedule-detail-horizon">
+                    <span>
+                      현재 일정은{" "}
+                      <strong>
+                        {formatScheduleDate(scheduleDetailHorizon.throughDate)}
+                      </strong>
+                      까지 등록되어 있습니다.
+                    </span>
+                    <button
+                      disabled={
+                        !scheduleDetailVehicle.isActive ||
+                        pendingScheduleAddVehicleId !== null ||
+                        pendingSchedulePeriodVehicleId !== null
+                      }
+                      onClick={openScheduleAddDialog}
+                      type="button"
+                    >
+                      {pendingScheduleAddVehicleId ===
+                      scheduleDetailVehicle.id
+                        ? "추가 중..."
+                        : "세차 일정 한 건 추가"}
+                    </button>
+                    <button
+                      disabled={
+                        !scheduleDetailVehicle.isActive ||
+                        todayDate < scheduleDetailHorizon.throughDate ||
+                        pendingScheduleAddVehicleId !== null ||
+                        pendingSchedulePeriodVehicleId !== null
+                      }
+                      onClick={() => void extendSchedulePeriod()}
+                      type="button"
+                    >
+                      {pendingSchedulePeriodVehicleId ===
+                      scheduleDetailVehicle.id
+                        ? "추가 중..."
+                        : "다음 관리 주기 일정 추가"}
+                    </button>
+                    {!scheduleDetailVehicle.isActive ? (
+                      <small>세차 중단 차량은 일정을 추가할 수 없습니다.</small>
+                    ) : todayDate < scheduleDetailHorizon.throughDate ? (
+                      <small>
+                        다음 관리 주기 일정은 현재 범위 종료일 이후에 추가할 수 있습니다.
+                      </small>
+                    ) : null}
+                  </div>
+                )}
+                <div
+                  aria-label="선택한 날짜 범위의 세차 일정"
+                  className="schedule-detail-window"
+                >
+                  {scheduleDetailTimelineEntries.length ? (
+                    <div className="schedule-detail-entry-list">
+                      {scheduleDetailTimelineEntries.map(
+                        renderScheduleDetailEntry,
+                      )}
+                    </div>
+                  ) : (
+                    <div className="schedule-detail-empty">
+                      선택한 기간에 세차 일정이 없습니다.
+                    </div>
+                  )}
+                </div>
+              </section>
+            </div>
+            {isScheduleAddDialogOpen && (
+              <div
+                className="vehicle-summary-backdrop schedule-add-backdrop"
+                onClick={() => {
+                  if (pendingScheduleAddVehicleId === null) {
+                    setIsScheduleAddDialogOpen(false);
+                  }
+                }}
+              >
+                <section
+                  aria-labelledby="schedule-add-title"
+                  aria-modal="true"
+                  className="vehicle-summary-dialog schedule-add-dialog"
+                  onClick={(event) => event.stopPropagation()}
+                  role="dialog"
+                >
+                  <header className="vehicle-summary-header">
+                    <div>
+                      <span className="eyebrow">
+                        <span className="eyebrow-dot" /> 세차 일정
+                      </span>
+                      <h2 id="schedule-add-title">추가할 날짜를 선택해 주세요</h2>
+                      <p>
+                        {scheduleDetailVehicle.plate} 세차 일정을 지정한 날짜에
+                        추가합니다.
+                      </p>
+                    </div>
+                    <button
+                      aria-label="일정 추가 창 닫기"
+                      className="vehicle-summary-close"
+                      disabled={pendingScheduleAddVehicleId !== null}
+                      onClick={() => setIsScheduleAddDialogOpen(false)}
+                      type="button"
+                    >
+                      ×
+                    </button>
+                  </header>
+                  <form
+                    className="schedule-add-form"
+                    onSubmit={(event) => void addWashSchedule(event)}
+                  >
+                    <label>
+                      <span>세차 날짜</span>
+                      <input
+                        autoFocus
+                        disabled={pendingScheduleAddVehicleId !== null}
+                        onChange={(event) =>
+                          setScheduleAddDateDraft(event.target.value)
+                        }
+                        required
+                        type="date"
+                        value={scheduleAddDateDraft}
+                      />
+                    </label>
+                    {scheduleAddError && (
+                      <div className="notice notice-error" role="alert">
+                        {scheduleAddError}
+                      </div>
+                    )}
+                    <footer className="vehicle-summary-footer">
+                      <button
+                        className="vehicle-summary-cancel"
+                        disabled={pendingScheduleAddVehicleId !== null}
+                        onClick={() => setIsScheduleAddDialogOpen(false)}
+                        type="button"
+                      >
+                        취소
+                      </button>
+                      <button
+                        className="submit-button"
+                        disabled={
+                          !scheduleAddDateDraft ||
+                          pendingScheduleAddVehicleId !== null
+                        }
+                        type="submit"
+                      >
+                        {pendingScheduleAddVehicleId !== null
+                          ? "추가 중..."
+                          : "일정 추가"}
+                      </button>
+                    </footer>
+                  </form>
+                </section>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+      {postponementMemoTarget && (
+        <div
+          className="vehicle-summary-backdrop postponement-memo-backdrop"
+          onClick={closePostponementMemo}
+        >
+          <section
+            aria-labelledby="postponement-memo-title"
+            aria-modal="true"
+            className="vehicle-summary-dialog schedule-add-dialog"
+            onClick={(event) => event.stopPropagation()}
+            role="dialog"
+          >
+            <header className="vehicle-summary-header">
+              <div>
+                <span className="eyebrow">
+                  <span className="eyebrow-dot" /> 세차 일정
+                </span>
+                <h2 id="postponement-memo-title">일정 연기 메모</h2>
+                <p>
+                  {vehicles.find(
+                    (vehicle) =>
+                      vehicle.id === postponementMemoTarget.vehicleId,
+                  )?.plate ?? "차량"}{" "}
+                  · {formatScheduleDate(postponementMemoTarget.date)}
+                </p>
+              </div>
+              <button
+                aria-label="일정 연기 메모 창 닫기"
+                className="vehicle-summary-close"
+                disabled={isSavingPostponementMemo}
+                onClick={closePostponementMemo}
+                type="button"
+              >
+                ×
+              </button>
+            </header>
+            <form
+              className="schedule-add-form postponement-memo-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void savePostponementMemo();
+              }}
+            >
+              <label>
+                <span>연기 사유 또는 변경 예정일</span>
+                <textarea
+                  autoFocus
+                  disabled={isSavingPostponementMemo}
+                  maxLength={5000}
+                  onChange={(event) =>
+                    setPostponementMemoDraft(event.target.value)
+                  }
+                  placeholder="일정 연기 메모를 입력하세요."
+                  rows={4}
+                  value={postponementMemoDraft}
+                />
+              </label>
+              {postponementMemoError && (
+                <div className="notice notice-error" role="alert">
+                  {postponementMemoError}
+                </div>
+              )}
+              <footer className="vehicle-summary-footer">
+                <button
+                  className="vehicle-summary-cancel"
+                  disabled={isSavingPostponementMemo}
+                  onClick={closePostponementMemo}
+                  type="button"
+                >
+                  취소
+                </button>
+                <button
+                  className="submit-button"
+                  disabled={isSavingPostponementMemo}
+                  type="submit"
+                >
+                  {isSavingPostponementMemo ? "저장 중..." : "일정 연기"}
+                </button>
+              </footer>
+            </form>
+          </section>
+        </div>
+      )}
     </>
   );
 }

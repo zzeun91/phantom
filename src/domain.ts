@@ -155,10 +155,32 @@ export type VehicleWashRecord = {
   completedAt: string;
 };
 
-export type VehiclePostponementStatus =
-  | "postponed-tomorrow"
-  | "postponed-next-week"
-  | "postponed-other";
+export type VehicleWashReschedule = {
+  vehicleId: string;
+  scheduledDate: string;
+  rescheduledDate: string;
+  updatedAt: string;
+};
+
+export type VehicleWashCancellation = {
+  vehicleId: string;
+  scheduledDate: string;
+  canceledAt: string;
+};
+
+export type VehicleWashAddition = {
+  vehicleId: string;
+  date: string;
+  createdAt: string;
+};
+
+export type VehicleScheduleHorizon = {
+  vehicleId: string;
+  throughDate: string;
+  updatedAt: string;
+};
+
+export type VehiclePostponementStatus = "postponed" | "postponed_completed";
 
 export type VehicleWashStatus =
   | "scheduled"
@@ -171,9 +193,8 @@ export function isVehicleWashStatus(
   return (
     value === "scheduled" ||
     value === "completed" ||
-    value === "postponed-tomorrow" ||
-    value === "postponed-next-week" ||
-    value === "postponed-other"
+    value === "postponed" ||
+    value === "postponed_completed"
   );
 }
 
@@ -181,7 +202,20 @@ export type VehiclePostponementRecord = {
   vehicleId: string;
   date: string;
   status: VehiclePostponementStatus;
+  updatedAt: string;
+};
+
+export type VehicleWashMemo = {
+  vehicleId: string;
+  date: string;
   memo: string;
+  updatedAt: string;
+};
+
+export type VehicleWashServiceOverride = {
+  vehicleId: string;
+  date: string;
+  service: "standard" | "interior" | "inside-out" | "simple";
   updatedAt: string;
 };
 
@@ -189,7 +223,6 @@ export type VehicleWashStatusResult = {
   vehicleId: string;
   date: string;
   status: VehicleWashStatus;
-  memo: string;
   updatedAt: string;
 };
 
@@ -217,8 +250,15 @@ export function adjustMonthlyWashDate(dateKey: string): string {
 }
 
 export function isVehicleScheduledOnDate(
-  vehicle: Vehicle,
+  vehicle: Pick<
+    Vehicle,
+    "id" | "isActive" | "startDate" | "washFrequency" | "weekdays"
+  >,
   dateKey: string,
+  reschedules: VehicleWashReschedule[] = [],
+  scheduleThroughDate?: string,
+  cancellations: VehicleWashCancellation[] = [],
+  additions: VehicleWashAddition[] = [],
 ): boolean {
   if (!vehicle.isActive) return false;
 
@@ -230,7 +270,51 @@ export function isVehicleScheduledOnDate(
   const startDate = new Date(`${vehicle.startDate}T00:00:00.000Z`);
   if (
     !Number.isFinite(date.getTime()) ||
-    date.toISOString().slice(0, 10) !== dateKey ||
+    date.toISOString().slice(0, 10) !== dateKey
+  ) {
+    return false;
+  }
+  const vehicleReschedules = reschedules.filter(
+    (reschedule) => reschedule.vehicleId === vehicle.id,
+  );
+  const canceledScheduleDates = new Set(
+    cancellations
+      .filter((cancellation) => cancellation.vehicleId === vehicle.id)
+      .map((cancellation) => cancellation.scheduledDate),
+  );
+  const rescheduledOccurrence = vehicleReschedules.find(
+    (reschedule) => reschedule.rescheduledDate === dateKey,
+  );
+  const additionDates = new Set(
+    additions
+      .filter((addition) => addition.vehicleId === vehicle.id)
+      .map((addition) => addition.date),
+  );
+  const isAddition =
+    additionDates.has(dateKey) ||
+    (rescheduledOccurrence !== undefined &&
+      additionDates.has(rescheduledOccurrence.scheduledDate));
+  if (
+    scheduleThroughDate &&
+    dateKey > scheduleThroughDate &&
+    !isAddition
+  ) {
+    return false;
+  }
+  if (rescheduledOccurrence) {
+    return !canceledScheduleDates.has(rescheduledOccurrence.scheduledDate);
+  }
+  if (canceledScheduleDates.has(dateKey)) return false;
+  if (
+    vehicleReschedules.some(
+      (reschedule) => reschedule.scheduledDate === dateKey,
+    )
+  ) {
+    return false;
+  }
+  if (additionDates.has(dateKey)) return true;
+
+  if (
     !Number.isFinite(startDate.getTime()) ||
     startDate.toISOString().slice(0, 10) !== vehicle.startDate
   ) {
@@ -275,10 +359,16 @@ export function isVehicleScheduledOnDate(
 }
 
 function getManagementPeriodBounds(
-  vehicle: Vehicle,
+  vehicle: Pick<Vehicle, "managementPeriod" | "washFrequency" | "startDate">,
   dateKey: string,
 ): { start: number; end: number } | null {
   const date = new Date(`${dateKey}T00:00:00.000Z`);
+  if (
+    !Number.isFinite(date.getTime()) ||
+    date.toISOString().slice(0, 10) !== dateKey
+  ) {
+    return null;
+  }
   if (
     vehicle.managementPeriod === "monthly" ||
     vehicle.managementPeriod === "twoMonths"
@@ -311,20 +401,70 @@ function getManagementPeriodBounds(
   return { start, end: start + periodDays * DAY_MILLISECONDS };
 }
 
-export function isInteriorWashScheduledOnDate(
+export function getManagementPeriodEndDate(
+  vehicle: Pick<Vehicle, "managementPeriod" | "washFrequency" | "startDate">,
+  dateKey: string,
+): string | null {
+  const period = getManagementPeriodBounds(vehicle, dateKey);
+  return period
+    ? new Date(period.end - DAY_MILLISECONDS).toISOString().slice(0, 10)
+    : null;
+}
+
+export function getNextManagementPeriodEndDate(
+  vehicle: Pick<Vehicle, "managementPeriod" | "washFrequency" | "startDate">,
+  throughDate: string,
+): string | null {
+  const currentEnd = new Date(`${throughDate}T00:00:00.000Z`);
+  if (
+    !Number.isFinite(currentEnd.getTime()) ||
+    currentEnd.toISOString().slice(0, 10) !== throughDate
+  ) {
+    return null;
+  }
+  currentEnd.setUTCDate(currentEnd.getUTCDate() + 1);
+  return getManagementPeriodEndDate(
+    vehicle,
+    currentEnd.toISOString().slice(0, 10),
+  );
+}
+
+export function getVehicleWashServiceOnDate(
   vehicle: Vehicle,
   dateKey: string,
-): boolean {
+  reschedules: VehicleWashReschedule[] = [],
+  scheduleThroughDate?: string,
+  cancellations: VehicleWashCancellation[] = [],
+  additions: VehicleWashAddition[] = [],
+  serviceOverrides: VehicleWashServiceOverride[] = [],
+): Service | "simple" {
+  if (
+    !isVehicleScheduledOnDate(
+      vehicle,
+      dateKey,
+      reschedules,
+      scheduleThroughDate,
+      cancellations,
+      additions,
+    )
+  ) {
+    return vehicle.service;
+  }
+
+  const serviceOverride = serviceOverrides.find(
+    (override) =>
+      override.vehicleId === vehicle.id && override.date === dateKey,
+  );
+  if (serviceOverride) return serviceOverride.service;
   if (
     vehicle.service !== "inside-out" ||
-    !isInteriorWashesPerPeriod(vehicle.interiorWashesPerPeriod) ||
-    !isVehicleScheduledOnDate(vehicle, dateKey)
+    !isInteriorWashesPerPeriod(vehicle.interiorWashesPerPeriod)
   ) {
-    return false;
+    return vehicle.service;
   }
 
   const period = getManagementPeriodBounds(vehicle, dateKey);
-  if (!period) return false;
+  if (!period) return "standard";
 
   const scheduledDates: string[] = [];
   for (
@@ -333,18 +473,50 @@ export function isInteriorWashScheduledOnDate(
     timestamp += DAY_MILLISECONDS
   ) {
     const scheduledDate = new Date(timestamp).toISOString().slice(0, 10);
-    if (isVehicleScheduledOnDate(vehicle, scheduledDate)) {
+    if (
+      isVehicleScheduledOnDate(
+        vehicle,
+        scheduledDate,
+        reschedules,
+        scheduleThroughDate,
+        cancellations,
+        additions,
+      )
+    ) {
       scheduledDates.push(scheduledDate);
     }
   }
 
   const visitIndex = scheduledDates.indexOf(dateKey);
-  if (visitIndex < 0) return false;
+  if (visitIndex < 0) return "standard";
   if (vehicle.interiorWashesPerPeriod === 1 || scheduledDates.length === 1) {
-    return visitIndex === 0;
+    return visitIndex === 0 ? "inside-out" : "standard";
   }
 
-  return visitIndex === 0 || visitIndex === Math.floor(scheduledDates.length / 2);
+  return visitIndex === 0 || visitIndex === Math.floor(scheduledDates.length / 2)
+    ? "inside-out"
+    : "standard";
+}
+
+export function isInteriorWashScheduledOnDate(
+  vehicle: Vehicle,
+  dateKey: string,
+  reschedules: VehicleWashReschedule[] = [],
+  scheduleThroughDate?: string,
+  cancellations: VehicleWashCancellation[] = [],
+  additions: VehicleWashAddition[] = [],
+  serviceOverrides: VehicleWashServiceOverride[] = [],
+): boolean {
+  const service = getVehicleWashServiceOnDate(
+    vehicle,
+    dateKey,
+    reschedules,
+    scheduleThroughDate,
+    cancellations,
+    additions,
+    serviceOverrides,
+  );
+  return service === "inside-out" || service === "interior";
 }
 
 export type AppState = {
@@ -353,5 +525,11 @@ export type AppState = {
   logs: WashLog[];
   vehicleWashRecords: VehicleWashRecord[];
   vehiclePostponements: VehiclePostponementRecord[];
+  vehicleWashMemos: VehicleWashMemo[];
+  vehicleWashServiceOverrides: VehicleWashServiceOverride[];
+  vehicleWashReschedules: VehicleWashReschedule[];
+  vehicleWashCancellations: VehicleWashCancellation[];
+  vehicleWashAdditions: VehicleWashAddition[];
+  vehicleScheduleHorizons: VehicleScheduleHorizon[];
   payments: PayrollPayment[];
 };
