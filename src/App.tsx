@@ -44,6 +44,7 @@ import type {
   VehicleWashReschedule,
   VehicleWashStatus,
   VehicleWashStatusResult,
+  VehicleScheduleBackupOverwrite,
   WashFrequency,
   WashLog,
 } from "./domain";
@@ -601,7 +602,7 @@ const initialForm = {
   discountCost: "",
   vatApplicable: false,
   paymentMethod: "transfer" as PaymentMethod | "",
-  billingTiming: "postpaid" as BillingTiming | "",
+  billingTiming: "" as BillingTiming | "",
   payerNames: "",
   taxInvoiceRequired: false,
   businessRegistrationNumber: "",
@@ -628,6 +629,56 @@ function isBackupDate(value: unknown): value is string {
     Number.isFinite(date.getTime()) &&
     date.toISOString().slice(0, 10) === value
   );
+}
+
+function getVehicleScheduleDates(
+  vehicle: Vehicle,
+  throughDate: string,
+  reschedules: VehicleWashReschedule[],
+  cancellations: VehicleWashCancellation[],
+  additions: VehicleWashAddition[],
+): string[] {
+  if (!isBackupDate(vehicle.startDate) || !isBackupDate(throughDate)) {
+    throw new Error(
+      `${formatVehiclePlate(vehicle.plate)} 차량의 세차 일정 비교 날짜가 올바르지 않습니다.`,
+    );
+  }
+  const vehicleReschedules = reschedules.filter(
+    (reschedule) => reschedule.vehicleId === vehicle.id,
+  );
+  const vehicleCancellations = cancellations.filter(
+    (cancellation) => cancellation.vehicleId === vehicle.id,
+  );
+  const vehicleAdditions = additions.filter(
+    (addition) => addition.vehicleId === vehicle.id,
+  );
+  const candidates = new Set<string>();
+  const cursor = new Date(`${vehicle.startDate}T00:00:00.000Z`);
+  while (cursor.toISOString().slice(0, 10) <= throughDate) {
+    const date = cursor.toISOString().slice(0, 10);
+    candidates.add(date);
+    if (date === throughDate) break;
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  vehicleReschedules
+    .filter((reschedule) => reschedule.rescheduledDate <= throughDate)
+    .forEach((reschedule) => candidates.add(reschedule.rescheduledDate));
+  vehicleAdditions
+    .filter((addition) => addition.date <= throughDate)
+    .forEach((addition) => candidates.add(addition.date));
+
+  return [...candidates]
+    .filter((date) =>
+      isVehicleScheduledOnDate(
+        vehicle,
+        date,
+        vehicleReschedules,
+        throughDate,
+        vehicleCancellations,
+        vehicleAdditions,
+      ),
+    )
+    .sort();
 }
 
 function vehicleWashStatusLabel(status: VehicleWashStatus): string {
@@ -871,7 +922,20 @@ export default function Home() {
     null,
   );
   const [isImportingBackup, setIsImportingBackup] = useState(false);
+  const [isOverwritingBackupSchedule, setIsOverwritingBackupSchedule] =
+    useState(false);
   const [backupNotice, setBackupNotice] = useState("");
+  const [backupScheduleConflict, setBackupScheduleConflict] = useState<{
+    vehicle: Vehicle;
+    overwrite: VehicleScheduleBackupOverwrite;
+    backupOnlyDates: string[];
+    currentOnlyDates: string[];
+    sharedDateCount: number;
+    rescheduleConflict?: {
+      backupReschedule: VehicleWashReschedule;
+      currentDescription: string;
+    };
+  } | null>(null);
   const [backupNoticeType, setBackupNoticeType] = useState<
     "success" | "error"
   >("success");
@@ -1159,6 +1223,7 @@ export default function Home() {
     let currentBackupAction = "";
     setIsImportingBackup(true);
     setBackupNotice("");
+    setBackupScheduleConflict(null);
     try {
       if (file.size > 50 * 1024 * 1024) {
         throw new Error("백업 파일은 50MB 이하만 업로드할 수 있습니다.");
@@ -1339,6 +1404,9 @@ export default function Home() {
       }
       const orderedVehicles = orderBackupVehicles(backupVehicles);
       const existingIds = new Set(vehicles.map((vehicle) => vehicle.id));
+      const currentVehiclesById = new Map(
+        vehicles.map((vehicle) => [vehicle.id, vehicle]),
+      );
       const updateCount = backupVehicles.filter((vehicle) =>
         existingIds.has(vehicle.id),
       ).length;
@@ -1407,17 +1475,101 @@ export default function Home() {
           horizon,
         ]),
       );
-      for (const horizon of backupHorizons) {
+      function createScheduleOverwrite(
+        vehicle: Vehicle,
+        scheduleHorizon: VehicleScheduleHorizon,
+      ): VehicleScheduleBackupOverwrite {
+        const vehicleId = vehicle.id;
+        return {
+          vehicle,
+          scheduleHorizon,
+          vehicleWashRecords: backupWashRecords.filter(
+            (record) => record.vehicleId === vehicleId,
+          ),
+          vehiclePostponements: backupPostponements.filter(
+            (record) => record.vehicleId === vehicleId,
+          ),
+          vehicleWashMemos: backupMemos.filter(
+            (memo) => memo.vehicleId === vehicleId,
+          ),
+          vehicleWashReschedules: backupReschedules.filter(
+            (reschedule) => reschedule.vehicleId === vehicleId,
+          ),
+          vehicleWashCancellations: backupCancellations.filter(
+            (cancellation) => cancellation.vehicleId === vehicleId,
+          ),
+          vehicleWashAdditions: backupAdditions.filter(
+            (addition) => addition.vehicleId === vehicleId,
+          ),
+          vehicleWashServiceOverrides: backupServiceOverrides.filter(
+            (override) => override.vehicleId === vehicleId,
+          ),
+        };
+      }
+      for (const [index, horizon] of backupHorizons.entries()) {
+        const backupVehicle = backupVehicles.find(
+          (vehicle) => vehicle.id === horizon.vehicleId,
+        );
+        if (!backupVehicle) {
+          throw new Error(
+            `백업의 관리 주기 범위에 해당 차량 정보가 없습니다. 차량 ID: ${horizon.vehicleId}`,
+          );
+        }
         const currentHorizon = currentHorizons.get(horizon.vehicleId);
         if (!currentHorizon) {
-          throw new Error("차량의 관리 주기 범위를 찾을 수 없습니다.");
+          throw new Error(
+            `${formatVehiclePlate(backupVehicle.plate)} 차량의 현재 관리 주기 범위를 찾을 수 없습니다. 차량 ID: ${horizon.vehicleId}`,
+          );
+        }
+        const currentVehicle = currentVehiclesById.get(horizon.vehicleId);
+        if (currentVehicle) {
+          const comparisonThroughDate =
+            currentHorizon.throughDate < horizon.throughDate
+              ? currentHorizon.throughDate
+              : horizon.throughDate;
+          const backupScheduleDates = getVehicleScheduleDates(
+            backupVehicle,
+            comparisonThroughDate,
+            backupReschedules,
+            backupCancellations,
+            backupAdditions,
+          );
+          const currentScheduleDates = getVehicleScheduleDates(
+            currentVehicle,
+            comparisonThroughDate,
+            restoredState.vehicleWashReschedules,
+            restoredState.vehicleWashCancellations,
+            restoredState.vehicleWashAdditions,
+          );
+          const currentScheduleDateSet = new Set(currentScheduleDates);
+          const backupScheduleDateSet = new Set(backupScheduleDates);
+          const backupOnlyDates = backupScheduleDates.filter(
+            (date) => !currentScheduleDateSet.has(date),
+          );
+          const currentOnlyDates = currentScheduleDates.filter(
+            (date) => !backupScheduleDateSet.has(date),
+          );
+          if (backupOnlyDates.length || currentOnlyDates.length) {
+            setBackupScheduleConflict({
+              vehicle: backupVehicle,
+              overwrite: createScheduleOverwrite(backupVehicle, horizon),
+              backupOnlyDates,
+              currentOnlyDates,
+              sharedDateCount: backupScheduleDates.length - backupOnlyDates.length,
+            });
+            throw new Error(
+              `${formatVehiclePlate(backupVehicle.plate)} 차량의 겹치는 기간 내 실제 세차 일정이 백업과 현재 데이터에서 다릅니다. 왼쪽/오른쪽 비교를 확인해 주세요.`,
+            );
+          }
         }
         if (currentHorizon.throughDate >= horizon.throughDate) continue;
-        await applyBackupAction("관리 주기 일정 복원 중", () =>
-          api.setVehicleScheduleHorizon(
-            horizon.vehicleId,
-            horizon.throughDate,
-          ),
+        await applyBackupAction(
+          `관리 주기 일정 복원 중 (${index + 1}/${backupHorizons.length}, 차량 ${formatVehiclePlate(backupVehicle.plate)})`,
+          () =>
+            api.setVehicleScheduleHorizon(
+              horizon.vehicleId,
+              horizon.throughDate,
+            ),
         );
       }
 
@@ -1460,8 +1612,154 @@ export default function Home() {
         ) {
           continue;
         }
+        const actionLabel =
+          `변경 일정 복원 중 (${index + 1}/${backupReschedules.length})`;
+        const currentVehicle = restoredState.vehicles.find(
+          (vehicle) => vehicle.id === reschedule.vehicleId,
+        );
+        const backupVehicle = backupVehicles.find(
+          (vehicle) => vehicle.id === reschedule.vehicleId,
+        );
+        const backupHorizon = backupHorizons.find(
+          (horizon) => horizon.vehicleId === reschedule.vehicleId,
+        );
+        const currentHorizon = currentHorizons.get(reschedule.vehicleId);
+        const previousDate =
+          currentReschedule?.rescheduledDate ?? reschedule.scheduledDate;
+        if (
+          currentVehicle &&
+          backupVehicle &&
+          backupHorizon &&
+          reschedule.rescheduledDate !== reschedule.scheduledDate &&
+          reschedule.rescheduledDate !== previousDate
+        ) {
+          const vehicleReschedules =
+            restoredState.vehicleWashReschedules.filter(
+              (item) => item.vehicleId === reschedule.vehicleId,
+            );
+          const otherReschedules = vehicleReschedules.filter(
+            (item) => item.scheduledDate !== reschedule.scheduledDate,
+          );
+          const effectiveCancellations = [
+            ...restoredState.vehicleWashCancellations,
+            ...backupCancellations,
+          ].filter((item) => item.vehicleId === reschedule.vehicleId);
+          const effectiveAdditions = [
+            ...restoredState.vehicleWashAdditions,
+            ...backupAdditions,
+          ].filter((item) => item.vehicleId === reschedule.vehicleId);
+          const conflictingReschedule = otherReschedules.find(
+            (item) =>
+              item.rescheduledDate === reschedule.rescheduledDate &&
+              !effectiveCancellations.some(
+                (cancellation) =>
+                  cancellation.scheduledDate === item.scheduledDate,
+              ),
+          );
+          const conflictingAddition = effectiveAdditions.some(
+            (addition) => addition.date === reschedule.rescheduledDate,
+          );
+          const throughDate =
+            currentHorizon &&
+            currentHorizon.throughDate > backupHorizon.throughDate
+              ? currentHorizon.throughDate
+              : backupHorizon.throughDate;
+          const sourceScheduleDateExists =
+            reschedule.scheduledDate <= throughDate &&
+            getVehicleScheduleDates(
+              currentVehicle,
+              throughDate,
+              [],
+              effectiveCancellations,
+              effectiveAdditions,
+            ).includes(reschedule.scheduledDate);
+          const sourceIsRestorable =
+            currentReschedule !== undefined ||
+            effectiveCancellations.some(
+              (cancellation) =>
+                cancellation.scheduledDate === reschedule.scheduledDate,
+            ) ||
+            effectiveAdditions.some(
+              (addition) => addition.date === reschedule.scheduledDate,
+            ) ||
+            sourceScheduleDateExists;
+          const conflictingScheduleDate =
+            reschedule.rescheduledDate <= throughDate &&
+            getVehicleScheduleDates(
+              currentVehicle,
+              throughDate,
+              otherReschedules,
+              effectiveCancellations,
+              effectiveAdditions,
+            ).includes(reschedule.rescheduledDate);
+          if (
+            currentVehicle.isActive &&
+            sourceIsRestorable &&
+            (conflictingReschedule ||
+              (conflictingAddition &&
+                !effectiveCancellations.some(
+                  (cancellation) =>
+                    cancellation.scheduledDate === reschedule.rescheduledDate,
+                )) ||
+              conflictingScheduleDate)
+          ) {
+            const originalCurrentVehicle =
+              currentVehiclesById.get(reschedule.vehicleId) ?? currentVehicle;
+            const comparisonThroughDate =
+              currentHorizon &&
+              currentHorizon.throughDate < backupHorizon.throughDate
+                ? currentHorizon.throughDate
+                : backupHorizon.throughDate;
+            const currentActualScheduleDates = getVehicleScheduleDates(
+              originalCurrentVehicle,
+              comparisonThroughDate,
+              restoredState.vehicleWashReschedules,
+              restoredState.vehicleWashCancellations,
+              restoredState.vehicleWashAdditions,
+            );
+            const backupActualScheduleDates = getVehicleScheduleDates(
+              backupVehicle,
+              comparisonThroughDate,
+              backupReschedules,
+              backupCancellations,
+              backupAdditions,
+            );
+            if (
+              currentActualScheduleDates.length ===
+                backupActualScheduleDates.length &&
+              currentActualScheduleDates.every(
+                (date, dateIndex) =>
+                  date === backupActualScheduleDates[dateIndex],
+              )
+            ) {
+              continue;
+            }
+            const currentDescription = conflictingReschedule
+              ? `변경 일정 ${conflictingReschedule.scheduledDate} → ${conflictingReschedule.rescheduledDate}`
+              : conflictingAddition
+                ? `추가 일정 ${reschedule.rescheduledDate}`
+                : `정기 일정 ${reschedule.rescheduledDate}`;
+            const apartmentAndPlate =
+              `${backupVehicle.apartmentName}, 차량 ${formatVehiclePlate(backupVehicle.plate)}`;
+            setBackupScheduleConflict({
+              vehicle: backupVehicle,
+              overwrite: createScheduleOverwrite(backupVehicle, backupHorizon),
+              backupOnlyDates: [],
+              currentOnlyDates: [],
+              sharedDateCount: 0,
+              rescheduleConflict: {
+                backupReschedule: reschedule,
+                currentDescription,
+              },
+            });
+            currentBackupAction = actionLabel;
+            throw new Error(
+              `${apartmentAndPlate}의 백업 변경 일정 ${reschedule.scheduledDate} → ${reschedule.rescheduledDate}가 현재 ${currentDescription}과 충돌합니다. 왼쪽/오른쪽 비교를 확인해 주세요.`,
+            );
+          }
+        }
         await applyBackupAction(
-          `변경 일정 복원 중 (${index + 1}/${backupReschedules.length})`,
+          actionLabel,
           () =>
             api.setVehicleWashReschedule(
               reschedule.vehicleId,
@@ -1538,6 +1836,38 @@ export default function Home() {
       setBackupNoticeType("error");
     } finally {
       setIsImportingBackup(false);
+    }
+  }
+
+  async function handleOverwriteBackupSchedule() {
+    if (!backupScheduleConflict || isOverwritingBackupSchedule) return;
+    const plate = formatVehiclePlate(backupScheduleConflict.vehicle.plate);
+    if (
+      !window.confirm(
+        `${plate} 차량의 세차 일정 설정과 기록을 백업 데이터로 덮어쓸까요?\n이 차량의 현재 일정 중 백업에 없는 항목은 삭제됩니다. 차량번호, 결제, 비용 정보는 변경되지 않습니다.`,
+      )
+    ) {
+      return;
+    }
+    setIsOverwritingBackupSchedule(true);
+    setBackupNotice("");
+    try {
+      await api.overwriteVehicleScheduleFromBackup(
+        backupScheduleConflict.overwrite,
+      );
+      setBackupScheduleConflict(null);
+      setBackupNotice(
+        `${plate} 차량의 세차 일정 데이터를 백업 기준으로 덮어썼습니다. 나머지 백업 항목을 적용하려면 백업 가져오기를 다시 실행해 주세요.`,
+      );
+      setBackupNoticeType("success");
+      await refreshData();
+    } catch (error) {
+      setBackupNotice(
+        errorMessage(error, `${plate} 차량의 세차 일정을 덮어쓰지 못했습니다.`),
+      );
+      setBackupNoticeType("error");
+    } finally {
+      setIsOverwritingBackupSchedule(false);
     }
   }
 
@@ -2182,10 +2512,8 @@ export default function Home() {
             : vehicle,
         ),
       ]);
-      setForm(initialForm);
-      setPayerVehicleSearch("");
-      setPendingVehicleRegistration(null);
-      setIsCreatingVehicle(false);
+      returnToVehicleList();
+      window.scrollTo({ top: 0, behavior: "smooth" });
       setNotice(
         `${formatVehiclePlate(savedVehicle.plate)} 차량이 등록되었습니다.`,
       );
@@ -2781,7 +3109,7 @@ export default function Home() {
                 {isCreatingVehicle
                   ? editingVehicle
                     ? "차량 정보 수정"
-                    : "새 차량 등록"
+                    : "차량 관리"
                   : "등록된 차량"}
               </h1>
               <p>
@@ -4310,7 +4638,11 @@ export default function Home() {
                 <div className="vehicle-backup-actions">
                   <button
                     className="vehicle-backup-button"
-                    disabled={isImportingBackup || vehicles.length === 0}
+                    disabled={
+                      isImportingBackup ||
+                      isOverwritingBackupSchedule ||
+                      vehicles.length === 0
+                    }
                     onClick={exportWorkspaceBackup}
                     type="button"
                   >
@@ -4318,7 +4650,9 @@ export default function Home() {
                   </button>
                   <button
                     className="vehicle-backup-button"
-                    disabled={isImportingBackup}
+                    disabled={
+                      isImportingBackup || isOverwritingBackupSchedule
+                    }
                     onClick={() => backupInputRef.current?.click()}
                     type="button"
                   >
@@ -4353,6 +4687,113 @@ export default function Home() {
                   </span>
                   <span>{backupNotice}</span>
                 </div>
+              )}
+              {backupScheduleConflict && (
+                <section
+                  aria-labelledby="backup-schedule-conflict-title"
+                  className="backup-schedule-conflict"
+                >
+                  <h2 id="backup-schedule-conflict-title">
+                    {backupScheduleConflict.vehicle.apartmentName}
+                    {" · "}
+                    {formatVehiclePlate(backupScheduleConflict.vehicle.plate)}
+                    {" "}실제 세차 일정 충돌 비교
+                  </h2>
+                  <p>
+                    {backupScheduleConflict.rescheduleConflict
+                      ? "백업 변경 일정과 현재 일정이 같은 날짜를 사용해 충돌합니다. 변경 전후 날짜를 비교했습니다."
+                      : `관리 주기 종료일은 비교하지 않고, 겹치는 관리 기간의 실제 세차 일정만 비교했습니다. 공통 일정 ${backupScheduleConflict.sharedDateCount}건이 일치합니다.`}
+                  </p>
+                  <div className="backup-conflict-comparison">
+                    {backupScheduleConflict.rescheduleConflict ? (
+                      <article className="backup-conflict-panel">
+                        <h3>백업 변경 일정</h3>
+                        <ul className="backup-conflict-dates">
+                          <li>
+                            {backupScheduleConflict.rescheduleConflict.backupReschedule.scheduledDate}
+                            {" → "}
+                            {backupScheduleConflict.rescheduleConflict.backupReschedule.rescheduledDate}
+                          </li>
+                        </ul>
+                      </article>
+                    ) : (
+                      <article className="backup-conflict-panel">
+                        <h3>
+                          백업에만 있는 실제 세차 일정
+                          {" "}({backupScheduleConflict.backupOnlyDates.length})
+                        </h3>
+                        {backupScheduleConflict.backupOnlyDates.length ? (
+                          <ul className="backup-conflict-dates">
+                            {backupScheduleConflict.backupOnlyDates
+                              .slice(0, 30)
+                              .map((date) => <li key={date}>{date}</li>)}
+                          </ul>
+                        ) : (
+                          <p>없음</p>
+                        )}
+                        {backupScheduleConflict.backupOnlyDates.length > 30 && (
+                          <small>
+                            외 {backupScheduleConflict.backupOnlyDates.length - 30}건
+                          </small>
+                        )}
+                      </article>
+                    )}
+                    <span
+                      aria-hidden="true"
+                      className="backup-conflict-divider"
+                    >
+                      비교
+                    </span>
+                    {backupScheduleConflict.rescheduleConflict ? (
+                      <article className="backup-conflict-panel">
+                        <h3>현재 데이터의 충돌 일정</h3>
+                        <ul className="backup-conflict-dates">
+                          <li>
+                            {backupScheduleConflict.rescheduleConflict.currentDescription}
+                          </li>
+                        </ul>
+                      </article>
+                    ) : (
+                      <article className="backup-conflict-panel">
+                        <h3>
+                          현재 데이터에만 있는 실제 세차 일정
+                          {" "}({backupScheduleConflict.currentOnlyDates.length})
+                        </h3>
+                        {backupScheduleConflict.currentOnlyDates.length ? (
+                          <ul className="backup-conflict-dates">
+                            {backupScheduleConflict.currentOnlyDates
+                              .slice(0, 30)
+                              .map((date) => <li key={date}>{date}</li>)}
+                          </ul>
+                        ) : (
+                          <p>없음</p>
+                        )}
+                        {backupScheduleConflict.currentOnlyDates.length > 30 && (
+                          <small>
+                            외 {backupScheduleConflict.currentOnlyDates.length - 30}건
+                          </small>
+                        )}
+                      </article>
+                    )}
+                  </div>
+                  <p>
+                    {backupScheduleConflict.rescheduleConflict
+                      ? "백업 일정으로 덮어쓰면 해당 차량의 현재 세차 일정 기록과 예외도 백업 기준으로 교체됩니다."
+                      : "한쪽에만 표시된 날짜는 겹치는 기간의 실제 일정 차이입니다."}
+                  </p>
+                  <button
+                    className="vehicle-backup-button backup-overwrite-button"
+                    disabled={
+                      isImportingBackup || isOverwritingBackupSchedule
+                    }
+                    onClick={() => void handleOverwriteBackupSchedule()}
+                    type="button"
+                  >
+                    {isOverwritingBackupSchedule
+                      ? "백업 일정 덮어쓰는 중..."
+                      : "백업 일정으로 덮어쓰기"}
+                  </button>
+                </section>
               )}
               <section className="recent-section backup-data-section">
                 <div className="recent-heading">

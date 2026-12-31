@@ -34,6 +34,7 @@ import type {
   VehicleWashPostponementResult,
   VehicleWashStatusResult,
   VehicleWashRecord,
+  VehicleScheduleBackupOverwrite,
   WashFrequency,
   WashLog,
 } from "../src/domain";
@@ -157,6 +158,20 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isArrayOf<T>(
+  value: unknown,
+  isEntry: (entry: unknown) => entry is T,
+): value is T[] {
+  return Array.isArray(value) && value.every(isEntry);
+}
+
+function hasDuplicateEntries<T>(
+  entries: T[],
+  keyFor: (entry: T) => string,
+): boolean {
+  return new Set(entries.map(keyFor)).size !== entries.length;
 }
 
 function requiredString(
@@ -1664,16 +1679,12 @@ async function handleApiRequest(
 
       const vehicle = await database
         .prepare(
-          "SELECT id, management_period, wash_frequency, is_random_schedule, start_date, weekdays_json FROM vehicles WHERE id = ?",
+          "SELECT id, is_random_schedule FROM vehicles WHERE id = ?",
         )
         .bind(body.vehicleId)
         .first<{
           id: string;
-          management_period: ManagementPeriod;
-          wash_frequency: WashFrequency;
           is_random_schedule: number;
-          start_date: string;
-          weekdays_json: string;
         }>();
       if (!vehicle) {
         throw new ApiError(404, "차량을 찾을 수 없습니다.");
@@ -1701,37 +1712,6 @@ async function handleApiRequest(
         } satisfies VehicleScheduleHorizon);
       }
 
-      let throughDate = horizon.through_date;
-      let periodsAdded = 0;
-      while (throughDate < body.throughDate && periodsAdded < 1000) {
-        const nextThroughDate = getNextManagementPeriodEndDate(
-          {
-            managementPeriod: vehicle.management_period,
-            washFrequency: vehicle.wash_frequency,
-            startDate: vehicle.start_date,
-          },
-          throughDate,
-        );
-        if (!nextThroughDate || nextThroughDate <= throughDate) {
-          throw new Error("관리 주기 종료일을 계산할 수 없습니다.");
-        }
-        throughDate = nextThroughDate;
-        periodsAdded += 1;
-      }
-      const isScheduledDate = isVehicleScheduledOnDate(
-        {
-          id: vehicle.id,
-          isActive: true,
-          startDate: vehicle.start_date,
-          washFrequency: vehicle.wash_frequency,
-          weekdays: parseJsonArray(vehicle.weekdays_json, isString),
-        },
-        body.throughDate,
-      );
-      if (throughDate !== body.throughDate && !isScheduledDate) {
-        throw new ApiError(400, "백업 일정 범위가 차량 관리 주기와 일치하지 않습니다.");
-      }
-
       const updatedAt = new Date().toISOString();
       const updateResult = await database
         .prepare(
@@ -1750,9 +1730,259 @@ async function handleApiRequest(
 
       return jsonResponse({
         vehicleId: body.vehicleId,
-        throughDate,
+        throughDate: body.throughDate,
         updatedAt,
       } satisfies VehicleScheduleHorizon);
+    }
+
+    if (
+      path === "/api/vehicle-schedule-backup-overwrite" &&
+      request.method === "PUT"
+    ) {
+      const body = await readJson(request);
+      if (!isRecord(body)) {
+        throw new ApiError(400, "백업 일정 데이터 형식이 올바르지 않습니다.");
+      }
+      const vehicle = parseVehicle(body.vehicle);
+      if (vehicle.isRandomSchedule) {
+        throw new ApiError(
+          400,
+          "랜덤 세차 차량의 일정은 백업 일정 덮어쓰기로 복원할 수 없습니다.",
+        );
+      }
+      const rawHorizon = body.scheduleHorizon;
+      if (
+        !isRecord(rawHorizon) ||
+        rawHorizon.vehicleId !== vehicle.id ||
+        !isDateKey(rawHorizon.throughDate) ||
+        typeof rawHorizon.updatedAt !== "string" ||
+        rawHorizon.throughDate < vehicle.startDate
+      ) {
+        throw new ApiError(400, "백업의 관리 주기 범위를 확인해 주세요.");
+      }
+      const isVehicleEntry = (
+        entry: unknown,
+      ): entry is Record<string, unknown> =>
+        isRecord(entry) && entry.vehicleId === vehicle.id;
+      const vehicleWashRecords = body.vehicleWashRecords;
+      const vehiclePostponements = body.vehiclePostponements;
+      const vehicleWashMemos = body.vehicleWashMemos;
+      const vehicleWashReschedules = body.vehicleWashReschedules;
+      const vehicleWashCancellations = body.vehicleWashCancellations;
+      const vehicleWashAdditions = body.vehicleWashAdditions;
+      const vehicleWashServiceOverrides = body.vehicleWashServiceOverrides;
+      if (
+        !isArrayOf(
+          vehicleWashRecords,
+          (entry): entry is VehicleWashRecord =>
+            isVehicleEntry(entry) &&
+            isDateKey(entry.date) &&
+            typeof entry.completedAt === "string",
+        ) ||
+        !isArrayOf(
+          vehiclePostponements,
+          (entry): entry is VehiclePostponementRecord =>
+            isVehicleEntry(entry) &&
+            isDateKey(entry.date) &&
+            (entry.status === "postponed" ||
+              entry.status === "postponed_completed") &&
+            typeof entry.updatedAt === "string",
+        ) ||
+        !isArrayOf(
+          vehicleWashMemos,
+          (entry): entry is VehicleWashMemo =>
+            isVehicleEntry(entry) &&
+            isDateKey(entry.date) &&
+            typeof entry.memo === "string" &&
+            entry.memo.length <= 10000 &&
+            typeof entry.specialNote === "string" &&
+            entry.specialNote.length <= 10000 &&
+            typeof entry.updatedAt === "string",
+        ) ||
+        !isArrayOf(
+          vehicleWashReschedules,
+          (entry): entry is VehicleWashReschedule =>
+            isVehicleEntry(entry) &&
+            isDateKey(entry.scheduledDate) &&
+            isDateKey(entry.rescheduledDate) &&
+            typeof entry.updatedAt === "string",
+        ) ||
+        !isArrayOf(
+          vehicleWashCancellations,
+          (entry): entry is VehicleWashCancellation =>
+            isVehicleEntry(entry) &&
+            isDateKey(entry.scheduledDate) &&
+            typeof entry.canceledAt === "string",
+        ) ||
+        !isArrayOf(
+          vehicleWashAdditions,
+          (entry): entry is VehicleWashAddition =>
+            isVehicleEntry(entry) &&
+            isDateKey(entry.date) &&
+            typeof entry.createdAt === "string",
+        ) ||
+        !isArrayOf(
+          vehicleWashServiceOverrides,
+          (entry): entry is VehicleWashServiceOverride =>
+            isVehicleEntry(entry) &&
+            isDateKey(entry.date) &&
+            (entry.service === "standard" ||
+              entry.service === "interior" ||
+              entry.service === "inside-out" ||
+              entry.service === "simple") &&
+            typeof entry.updatedAt === "string",
+        )
+      ) {
+        throw new ApiError(400, "백업의 차량 세차 일정 데이터 형식이 올바르지 않습니다.");
+      }
+      const statusDates = [
+        ...vehicleWashRecords.map((record) => record.date),
+        ...vehiclePostponements.map((record) => record.date),
+      ];
+      if (
+        hasDuplicateEntries(vehicleWashRecords, (record) => record.date) ||
+        hasDuplicateEntries(
+          vehiclePostponements,
+          (record) => record.date,
+        ) ||
+        new Set(statusDates).size !== statusDates.length ||
+        hasDuplicateEntries(vehicleWashMemos, (memo) => memo.date) ||
+        hasDuplicateEntries(
+          vehicleWashReschedules,
+          (reschedule) => reschedule.scheduledDate,
+        ) ||
+        hasDuplicateEntries(
+          vehicleWashReschedules,
+          (reschedule) => reschedule.rescheduledDate,
+        ) ||
+        hasDuplicateEntries(
+          vehicleWashCancellations,
+          (cancellation) => cancellation.scheduledDate,
+        ) ||
+        hasDuplicateEntries(
+          vehicleWashAdditions,
+          (addition) => addition.date,
+        ) ||
+        vehicleWashAdditions.some((addition) =>
+          vehicleWashCancellations.some(
+            (cancellation) =>
+              cancellation.scheduledDate === addition.date,
+          ),
+        ) ||
+        hasDuplicateEntries(
+          vehicleWashServiceOverrides,
+          (override) => override.date,
+        )
+      ) {
+        throw new ApiError(400, "백업의 차량 세차 일정에 중복된 항목이 있습니다.");
+      }
+      const currentVehicle = await database
+        .prepare("SELECT id FROM vehicles WHERE id = ?")
+        .bind(vehicle.id)
+        .first<{ id: string }>();
+      if (!currentVehicle) {
+        throw new ApiError(404, "덮어쓸 차량을 찾을 수 없습니다.");
+      }
+
+      const scheduleHorizon: VehicleScheduleHorizon = {
+        vehicleId: vehicle.id,
+        throughDate: rawHorizon.throughDate,
+        updatedAt: rawHorizon.updatedAt,
+      };
+      const statements = [
+        database
+          .prepare(
+            "UPDATE vehicles SET is_active = ?, management_period = ?, wash_frequency = ?, is_random_schedule = ?, weekdays_json = ?, start_date = ?, service = ?, interior_washes_per_period = ? WHERE id = ?",
+          )
+          .bind(
+            vehicle.isActive ? 1 : 0,
+            vehicle.managementPeriod,
+            vehicle.washFrequency,
+            vehicle.isRandomSchedule ? 1 : 0,
+            JSON.stringify(vehicle.weekdays),
+            vehicle.startDate,
+            vehicle.service,
+            vehicle.interiorWashesPerPeriod,
+            vehicle.id,
+          ),
+        database
+          .prepare("DELETE FROM vehicle_wash_records WHERE vehicle_id = ?")
+          .bind(vehicle.id),
+        database
+          .prepare(
+            "DELETE FROM vehicle_wash_postponements WHERE vehicle_id = ?",
+          )
+          .bind(vehicle.id),
+        database
+          .prepare("DELETE FROM vehicle_wash_memos WHERE vehicle_id = ?")
+          .bind(vehicle.id),
+        database
+          .prepare(
+            "DELETE FROM vehicle_wash_reschedules WHERE vehicle_id = ?",
+          )
+          .bind(vehicle.id),
+        database
+          .prepare(
+            "DELETE FROM vehicle_wash_cancellations WHERE vehicle_id = ?",
+          )
+          .bind(vehicle.id),
+        database
+          .prepare(
+            "DELETE FROM vehicle_wash_schedule_additions WHERE vehicle_id = ?",
+          )
+          .bind(vehicle.id),
+        database
+          .prepare(
+            "DELETE FROM vehicle_wash_service_overrides WHERE vehicle_id = ?",
+          )
+          .bind(vehicle.id),
+        database
+          .prepare(
+            "INSERT INTO vehicle_schedule_horizons (vehicle_id, through_date, updated_at) VALUES (?, ?, ?) ON CONFLICT(vehicle_id) DO UPDATE SET through_date = excluded.through_date, updated_at = excluded.updated_at",
+          )
+          .bind(
+            scheduleHorizon.vehicleId,
+            scheduleHorizon.throughDate,
+            scheduleHorizon.updatedAt,
+          ),
+        database
+          .prepare(
+            "INSERT INTO vehicle_wash_records (vehicle_id, date, completed_at) SELECT ?, json_extract(value, '$.date'), json_extract(value, '$.completedAt') FROM json_each(?)",
+          )
+          .bind(vehicle.id, JSON.stringify(vehicleWashRecords)),
+        database
+          .prepare(
+            "INSERT INTO vehicle_wash_postponements (vehicle_id, date, status, memo, updated_at) SELECT ?, json_extract(value, '$.date'), json_extract(value, '$.status'), '', json_extract(value, '$.updatedAt') FROM json_each(?)",
+          )
+          .bind(vehicle.id, JSON.stringify(vehiclePostponements)),
+        database
+          .prepare(
+            "INSERT INTO vehicle_wash_memos (vehicle_id, date, memo, special_note, updated_at) SELECT ?, json_extract(value, '$.date'), json_extract(value, '$.memo'), json_extract(value, '$.specialNote'), json_extract(value, '$.updatedAt') FROM json_each(?)",
+          )
+          .bind(vehicle.id, JSON.stringify(vehicleWashMemos)),
+        database
+          .prepare(
+            "INSERT INTO vehicle_wash_reschedules (vehicle_id, scheduled_date, rescheduled_date, updated_at) SELECT ?, json_extract(value, '$.scheduledDate'), json_extract(value, '$.rescheduledDate'), json_extract(value, '$.updatedAt') FROM json_each(?)",
+          )
+          .bind(vehicle.id, JSON.stringify(vehicleWashReschedules)),
+        database
+          .prepare(
+            "INSERT INTO vehicle_wash_cancellations (vehicle_id, scheduled_date, canceled_at) SELECT ?, json_extract(value, '$.scheduledDate'), json_extract(value, '$.canceledAt') FROM json_each(?)",
+          )
+          .bind(vehicle.id, JSON.stringify(vehicleWashCancellations)),
+        database
+          .prepare(
+            "INSERT INTO vehicle_wash_schedule_additions (vehicle_id, date, created_at) SELECT ?, json_extract(value, '$.date'), json_extract(value, '$.createdAt') FROM json_each(?)",
+          )
+          .bind(vehicle.id, JSON.stringify(vehicleWashAdditions)),
+        database
+          .prepare(
+            "INSERT INTO vehicle_wash_service_overrides (vehicle_id, date, service, updated_at) SELECT ?, json_extract(value, '$.date'), json_extract(value, '$.service'), json_extract(value, '$.updatedAt') FROM json_each(?)",
+          )
+          .bind(vehicle.id, JSON.stringify(vehicleWashServiceOverrides)),
+      ];
+      await database.batch(statements);
+      return jsonResponse({ ok: true });
     }
 
     if (

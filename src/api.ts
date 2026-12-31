@@ -3,6 +3,7 @@ import type {
   Employee,
   PayrollPayment,
   Vehicle,
+  VehicleScheduleBackupOverwrite,
   VehicleScheduleHorizon,
   VehicleWashReschedule,
   VehicleWashStatus,
@@ -257,6 +258,15 @@ export function setVehicleScheduleHorizon(
   return request("/api/vehicle-schedule-horizons", {
     method: "PUT",
     body: jsonBody({ vehicleId, throughDate }),
+  });
+}
+
+export function overwriteVehicleScheduleFromBackup(
+  schedule: VehicleScheduleBackupOverwrite,
+): Promise<{ ok: true }> {
+  return request("/api/vehicle-schedule-backup-overwrite", {
+    method: "PUT",
+    body: jsonBody(schedule),
   });
 }
 

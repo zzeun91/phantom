@@ -624,3 +624,15 @@ export type AppState = {
   vehicleScheduleHorizons: VehicleScheduleHorizon[];
   payments: PayrollPayment[];
 };
+
+export type VehicleScheduleBackupOverwrite = {
+  vehicle: Vehicle;
+  scheduleHorizon: VehicleScheduleHorizon;
+  vehicleWashRecords: VehicleWashRecord[];
+  vehiclePostponements: VehiclePostponementRecord[];
+  vehicleWashMemos: VehicleWashMemo[];
+  vehicleWashReschedules: VehicleWashReschedule[];
+  vehicleWashCancellations: VehicleWashCancellation[];
+  vehicleWashAdditions: VehicleWashAddition[];
+  vehicleWashServiceOverrides: VehicleWashServiceOverride[];
+};
