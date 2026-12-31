@@ -125,6 +125,7 @@ export type Vehicle = {
   taxInvoiceEmail: string;
   managementPeriod: ManagementPeriod;
   washFrequency: WashFrequency;
+  isRandomSchedule?: boolean;
   weekdays: string[];
   startDate: string;
   service: Service;
@@ -209,6 +210,7 @@ export type VehicleWashMemo = {
   vehicleId: string;
   date: string;
   memo: string;
+  specialNote: string;
   updatedAt: string;
 };
 
@@ -224,6 +226,14 @@ export type VehicleWashStatusResult = {
   date: string;
   status: VehicleWashStatus;
   updatedAt: string;
+};
+
+export type VehicleWashPostponementResult = {
+  vehicleWashRecords: VehicleWashRecord[];
+  vehiclePostponements: VehiclePostponementRecord[];
+  vehicleWashMemos: VehicleWashMemo[];
+  vehicleWashReschedules: VehicleWashReschedule[];
+  vehicleWashServiceOverrides: VehicleWashServiceOverride[];
 };
 
 export type PayrollPayment = {
@@ -252,7 +262,12 @@ export function adjustMonthlyWashDate(dateKey: string): string {
 export function isVehicleScheduledOnDate(
   vehicle: Pick<
     Vehicle,
-    "id" | "isActive" | "startDate" | "washFrequency" | "weekdays"
+    | "id"
+    | "isActive"
+    | "startDate"
+    | "washFrequency"
+    | "isRandomSchedule"
+    | "weekdays"
   >,
   dateKey: string,
   reschedules: VehicleWashReschedule[] = [],
@@ -297,7 +312,8 @@ export function isVehicleScheduledOnDate(
   if (
     scheduleThroughDate &&
     dateKey > scheduleThroughDate &&
-    !isAddition
+    !isAddition &&
+    !rescheduledOccurrence
   ) {
     return false;
   }
@@ -313,6 +329,7 @@ export function isVehicleScheduledOnDate(
     return false;
   }
   if (additionDates.has(dateKey)) return true;
+  if (vehicle.isRandomSchedule === true) return false;
 
   if (
     !Number.isFinite(startDate.getTime()) ||
@@ -358,6 +375,65 @@ export function isVehicleScheduledOnDate(
   return (targetWeek - startWeek) % 2 === 0;
 }
 
+export function getFollowingVehicleWashScheduleDates(
+  vehicle: Pick<
+    Vehicle,
+    | "id"
+    | "isActive"
+    | "startDate"
+    | "washFrequency"
+    | "isRandomSchedule"
+    | "weekdays"
+  >,
+  afterDate: string,
+  count: number,
+  excludedDates: ReadonlySet<string> = new Set(),
+): string[] {
+  if (
+    vehicle.isRandomSchedule === true ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(afterDate) ||
+    !Number.isSafeInteger(count) ||
+    count <= 0
+  ) {
+    return [];
+  }
+
+  const firstCandidate = new Date(`${afterDate}T00:00:00.000Z`);
+  if (
+    !Number.isFinite(firstCandidate.getTime()) ||
+    firstCandidate.toISOString().slice(0, 10) !== afterDate
+  ) {
+    return [];
+  }
+  const minimumDaysAfter = vehicle.washFrequency === "biweekly" ? 14 : 2;
+  firstCandidate.setUTCDate(firstCandidate.getUTCDate() + minimumDaysAfter);
+  const cadenceVehicle =
+    vehicle.washFrequency === "biweekly"
+      ? { ...vehicle, startDate: afterDate }
+      : vehicle;
+
+  const daysPerOccurrence =
+    vehicle.washFrequency === "monthly"
+      ? 32
+      : vehicle.washFrequency === "biweekly"
+        ? 14
+        : 7;
+  const maxDaysToSearch = count * daysPerOccurrence + 366;
+  const dates: string[] = [];
+  for (let offset = 0; offset <= maxDaysToSearch && dates.length < count; offset += 1) {
+    const candidate = new Date(firstCandidate);
+    candidate.setUTCDate(candidate.getUTCDate() + offset);
+    const dateKey = candidate.toISOString().slice(0, 10);
+    if (
+      !excludedDates.has(dateKey) &&
+      isVehicleScheduledOnDate(cadenceVehicle, dateKey)
+    ) {
+      dates.push(dateKey);
+    }
+  }
+  return dates;
+}
+
 function getManagementPeriodBounds(
   vehicle: Pick<Vehicle, "managementPeriod" | "washFrequency" | "startDate">,
   dateKey: string,
@@ -399,6 +475,20 @@ function getManagementPeriodBounds(
   const periodIndex = Math.floor(elapsedDays / periodDays);
   const start = startDate.getTime() + periodIndex * periodDays * DAY_MILLISECONDS;
   return { start, end: start + periodDays * DAY_MILLISECONDS };
+}
+
+export function getManagementPeriodRange(
+  vehicle: Pick<Vehicle, "managementPeriod" | "washFrequency" | "startDate">,
+  dateKey: string,
+): { startDate: string; endDate: string } | null {
+  const bounds = getManagementPeriodBounds(vehicle, dateKey);
+  if (!bounds) return null;
+  return {
+    startDate: new Date(bounds.start).toISOString().slice(0, 10),
+    endDate: new Date(bounds.end - DAY_MILLISECONDS)
+      .toISOString()
+      .slice(0, 10),
+  };
 }
 
 export function getManagementPeriodEndDate(
@@ -456,6 +546,7 @@ export function getVehicleWashServiceOnDate(
       override.vehicleId === vehicle.id && override.date === dateKey,
   );
   if (serviceOverride) return serviceOverride.service;
+  if (vehicle.isRandomSchedule === true) return vehicle.service;
   if (
     vehicle.service !== "inside-out" ||
     !isInteriorWashesPerPeriod(vehicle.interiorWashesPerPeriod)

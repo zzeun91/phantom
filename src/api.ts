@@ -12,6 +12,8 @@ import type {
   VehicleWashAddition,
   VehicleWashCancellation,
   VehicleWashRecord,
+  VehicleWashPostponementResult,
+  VehiclePostponementStatus,
   WashLog,
 } from "./domain";
 
@@ -153,10 +155,27 @@ export function setVehicleWashMemo(
   vehicleId: string,
   date: string,
   memo: string,
+  specialNote?: string,
 ): Promise<VehicleWashMemo> {
   return request("/api/vehicle-wash-memos", {
     method: "PUT",
-    body: jsonBody({ vehicleId, date, memo }),
+    body: jsonBody({
+      vehicleId,
+      date,
+      memo,
+      ...(specialNote === undefined ? {} : { specialNote }),
+    }),
+  });
+}
+
+export function setVehicleWashSpecialNote(
+  vehicleId: string,
+  date: string,
+  specialNote: string,
+): Promise<VehicleWashMemo> {
+  return request("/api/vehicle-wash-memos", {
+    method: "PUT",
+    body: jsonBody({ vehicleId, date, specialNote }),
   });
 }
 
@@ -179,6 +198,25 @@ export function setVehicleWashReschedule(
   return request("/api/vehicle-wash-reschedules", {
     method: "PUT",
     body: jsonBody({ vehicleId, scheduledDate, rescheduledDate }),
+  });
+}
+
+export function postponeVehicleWashSchedule(
+  vehicleId: string,
+  scheduledDate: string,
+  rescheduledDate: string,
+  status: VehiclePostponementStatus | null,
+  memo: string,
+): Promise<VehicleWashPostponementResult> {
+  return request("/api/vehicle-wash-postponements/reschedule", {
+    method: "POST",
+    body: jsonBody({
+      vehicleId,
+      scheduledDate,
+      rescheduledDate,
+      status,
+      memo,
+    }),
   });
 }
 

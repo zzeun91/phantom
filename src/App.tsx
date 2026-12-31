@@ -10,6 +10,8 @@ import {
   adjustMonthlyWashDate,
   formatBusinessRegistrationNumber,
   formatPhoneNumber,
+  getManagementPeriodEndDate,
+  getManagementPeriodRange,
   getVehicleWashServiceOnDate,
   isBillingTiming,
   isInteriorWashesPerPeriod,
@@ -30,6 +32,7 @@ import type {
   PayrollPayment,
   Service,
   Vehicle,
+  VehiclePostponementStatus,
   VehiclePostponementRecord,
   VehicleScheduleHorizon,
   VehicleSize,
@@ -56,6 +59,25 @@ const WEEKDAYS = [
   { short: "일", full: "일요일" },
 ];
 
+const CALENDAR_WEEKDAYS = [
+  WEEKDAYS[6],
+  WEEKDAYS[0],
+  WEEKDAYS[1],
+  WEEKDAYS[2],
+  WEEKDAYS[3],
+  WEEKDAYS[4],
+  WEEKDAYS[5],
+];
+
+function sortWeekdaysSundayFirst(weekdays: string[]) {
+  return [...weekdays].sort((a, b) => {
+    const aIndex = CALENDAR_WEEKDAYS.findIndex((day) => day.short === a);
+    const bIndex = CALENDAR_WEEKDAYS.findIndex((day) => day.short === b);
+    return (aIndex < 0 ? CALENDAR_WEEKDAYS.length : aIndex) -
+      (bIndex < 0 ? CALENDAR_WEEKDAYS.length : bIndex);
+  });
+}
+
 const SERVICE_FILTER_OPTIONS: Service[] = [
   "standard",
   "interior",
@@ -79,6 +101,31 @@ function localDateString(date: Date) {
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
+}
+
+function effectiveVehicleScheduleHorizon(
+  vehicle: Vehicle,
+  horizon: VehicleScheduleHorizon | undefined,
+): VehicleScheduleHorizon {
+  if (vehicle.isRandomSchedule === true) {
+    return {
+      vehicleId: vehicle.id,
+      throughDate: vehicle.startDate,
+      updatedAt: "",
+    };
+  }
+  if (horizon?.throughDate) return horizon;
+
+  const todayDate = localDateString(new Date());
+  const referenceDate =
+    todayDate > vehicle.startDate ? todayDate : vehicle.startDate;
+  const throughDate =
+    getManagementPeriodEndDate(vehicle, referenceDate) ?? vehicle.startDate;
+  return {
+    vehicleId: vehicle.id,
+    throughDate,
+    updatedAt: "",
+  };
 }
 
 function shiftDateByMonths(dateKey: string, months: number) {
@@ -271,26 +318,43 @@ function Icon({
 
 function formatDate(date: string) {
   if (!date) return "날짜를 선택해 주세요";
-  return new Intl.DateTimeFormat("ko-KR", {
+  const formatted = new Intl.DateTimeFormat("ko-KR", {
     year: "numeric",
     month: "long",
     day: "numeric",
     weekday: "short",
   }).format(new Date(`${date}T00:00:00`));
+  return formatted.replace(/ ([월화수목금토일])$/, " ($1)");
 }
 
 function formatScheduleDate(date: string) {
-  return formatDate(date).replace(/ ([월화수목금토일])$/, " ($1)");
+  return formatDate(date);
 }
 
-function managementPeriodLabel(period: ManagementPeriod | "") {
+function isManagementPeriod(value: unknown): value is ManagementPeriod {
+  return MANAGEMENT_PERIODS.some((period) => period.value === value);
+}
+
+function isWashFrequency(value: unknown): value is WashFrequency {
+  return WASH_FREQUENCIES.some((frequency) => frequency.value === value);
+}
+
+function managementPeriodLabel(
+  period: ManagementPeriod | "",
+  isRandomSchedule = false,
+) {
+  if (isRandomSchedule) return "랜덤 세차";
   return (
     MANAGEMENT_PERIODS.find((item) => item.value === period)?.label ??
     "선택해 주세요"
   );
 }
 
-function washFrequencyLabel(frequency: WashFrequency | "") {
+function washFrequencyLabel(
+  frequency: WashFrequency | "",
+  isRandomSchedule = false,
+) {
+  if (isRandomSchedule) return "건별 등록";
   return (
     WASH_FREQUENCIES.find((item) => item.value === frequency)?.label ??
     "선택해 주세요"
@@ -325,13 +389,30 @@ function serviceLabel(service: Service | "simple") {
 }
 
 function vehicleServiceLabel(
-  vehicle: Pick<Vehicle, "service" | "interiorWashesPerPeriod">,
+  vehicle: Pick<Vehicle, "service" | "interiorWashesPerPeriod" | "isRandomSchedule">,
 ) {
   const label = serviceLabel(vehicle.service);
+  if (vehicle.isRandomSchedule === true && vehicle.service === "inside-out") {
+    return `${label} · 매회 내부 포함`;
+  }
   return vehicle.service === "inside-out" &&
     vehicle.interiorWashesPerPeriod !== null
     ? `${label} · 내부 ${vehicle.interiorWashesPerPeriod}회/관리주기`
     : label;
+}
+
+function combineWashMemoText(...values: string[]) {
+  return [...new Set(values.map((value) => value.trim()).filter(Boolean))].join(
+    "\n",
+  );
+}
+
+function vehicleWashMemoText(
+  memo: Pick<VehicleWashMemo, "memo" | "specialNote"> | undefined,
+) {
+  return memo
+    ? combineWashMemoText(memo.memo, memo.specialNote)
+    : "";
 }
 
 function normalizeMobilePhoneInput(value: string) {
@@ -360,6 +441,14 @@ function vehicleSizeLabel(vehicleSize: VehicleSize | null) {
     VEHICLE_SIZES.find((size) => size.value === vehicleSize)?.label ??
     "미선택"
   );
+}
+
+function formatVehiclePlate(plate: string) {
+  const normalizedPlate = plate.trim().replace(/\s+/g, " ");
+  const match = normalizedPlate.match(/^(.*[가-힣])\s*(\d{4})$/u);
+  return match
+    ? `${match[1].trimEnd()} ${match[2]}`
+    : normalizedPlate;
 }
 
 type VehiclePlateConflict = {
@@ -416,8 +505,8 @@ function vehiclePlateConflictMessage(
   conflict: VehiclePlateConflict,
 ) {
   return conflict.matchType === "exact"
-    ? `입력한 차량번호(${plate})와 등록된 차량번호(${conflict.existingPlate})가 같습니다.`
-    : `뒷자리 숫자 4자리(${conflict.lastFourDigits})가 등록된 차량번호(${conflict.existingPlate})와 같습니다.`;
+    ? `입력한 차량번호(${formatVehiclePlate(plate)})와 등록된 차량번호(${formatVehiclePlate(conflict.existingPlate)})가 같습니다.`
+    : `뒷자리 숫자 4자리(${conflict.lastFourDigits})가 등록된 차량번호(${formatVehiclePlate(conflict.existingPlate)})와 같습니다.`;
 }
 
 type PendingVehicleRegistration = {
@@ -428,36 +517,49 @@ type PendingVehicleRegistration = {
 
 type ApartmentName = (typeof APARTMENTS)[number]["value"];
 
-function vehicleNetCost(
-  vehicle: Pick<
-    Vehicle,
-    "externalCost" | "interiorCost" | "discountCost"
-  >,
+function managementPeriodCostMultiplier(
+  period: ManagementPeriod | "",
+  isRandomSchedule = false,
 ) {
-  return vehicle.externalCost + vehicle.interiorCost - vehicle.discountCost;
+  if (isRandomSchedule) return 1;
+  return period === "eightWeeks" || period === "twoMonths" ? 2 : 1;
 }
 
-function vehicleVatCost(
-  vehicle: Pick<
-    Vehicle,
-    | "externalCost"
-    | "interiorCost"
-    | "discountCost"
-    | "vatApplicable"
-  >,
+type VehicleCostDetails = Pick<
+  Vehicle,
+  | "externalCost"
+  | "interiorCost"
+  | "discountCost"
+  | "managementPeriod"
+  | "isRandomSchedule"
+  | "vatApplicable"
+>;
+
+function vehicleNetCost(
+  vehicle: VehicleCostDetails,
 ) {
+  return (
+    (vehicle.externalCost + vehicle.interiorCost - vehicle.discountCost) *
+    managementPeriodCostMultiplier(
+      vehicle.managementPeriod,
+      vehicle.isRandomSchedule === true,
+    )
+  );
+}
+
+function vehicleCostBasisLabel(
+  vehicle: Pick<Vehicle, "managementPeriod" | "isRandomSchedule">,
+) {
+  return vehicle.isRandomSchedule === true
+    ? "1회 세차"
+    : `${managementPeriodLabel(vehicle.managementPeriod)} 관리 주기`;
+}
+
+function vehicleVatCost(vehicle: VehicleCostDetails) {
   return vehicle.vatApplicable ? Math.round(vehicleNetCost(vehicle) / 10) : 0;
 }
 
-function vehicleTotalCost(
-  vehicle: Pick<
-    Vehicle,
-    | "externalCost"
-    | "interiorCost"
-    | "discountCost"
-    | "vatApplicable"
-  >,
-) {
+function vehicleTotalCost(vehicle: VehicleCostDetails) {
   return vehicleNetCost(vehicle) + vehicleVatCost(vehicle);
 }
 
@@ -492,23 +594,24 @@ const initialForm = {
   parkingFloor: "B2",
   plate: "",
   model: "",
-  vehicleSize: "" as VehicleSize | "",
+  vehicleSize: "regular" as VehicleSize | "",
   color: "",
   externalCost: "",
   interiorCost: "",
   discountCost: "",
   vatApplicable: false,
-  paymentMethod: "" as PaymentMethod | "",
-  billingTiming: "" as BillingTiming | "",
+  paymentMethod: "transfer" as PaymentMethod | "",
+  billingTiming: "postpaid" as BillingTiming | "",
   payerNames: "",
   taxInvoiceRequired: false,
   businessRegistrationNumber: "",
   taxInvoiceEmail: "",
   managementPeriod: "fourWeeks" as ManagementPeriod | "",
   washFrequency: "" as WashFrequency | "",
+  isRandomSchedule: false,
   weekdays: [] as string[],
   startDate: "",
-  service: "" as Service | "",
+  service: "standard" as Service | "",
   interiorWashesPerPeriod: "" as InteriorWashesPerPeriod | "",
   note: "",
 };
@@ -596,6 +699,8 @@ function isVehicleBackupEntry(value: unknown): value is Vehicle {
       vehicle.interiorWashesPerPeriod === 2) &&
     typeof vehicle.managementPeriod === "string" &&
     typeof vehicle.washFrequency === "string" &&
+    (vehicle.isRandomSchedule === undefined ||
+      typeof vehicle.isRandomSchedule === "boolean") &&
     typeof vehicle.service === "string"
   );
 }
@@ -626,9 +731,13 @@ function isVehiclePostponementBackupEntry(
   );
 }
 
+type VehicleWashMemoBackupEntry = Omit<VehicleWashMemo, "specialNote"> & {
+  specialNote?: string;
+};
+
 function isVehicleWashMemoBackupEntry(
   value: unknown,
-): value is VehicleWashMemo {
+): value is VehicleWashMemoBackupEntry {
   return (
     isObjectRecord(value) &&
     typeof value.vehicleId === "string" &&
@@ -636,6 +745,9 @@ function isVehicleWashMemoBackupEntry(
     isBackupDate(value.date) &&
     typeof value.memo === "string" &&
     value.memo.length <= 5000 &&
+    (value.specialNote === undefined ||
+      (typeof value.specialNote === "string" &&
+        value.specialNote.length <= 10001)) &&
     typeof value.updatedAt === "string"
   );
 }
@@ -764,6 +876,7 @@ export default function Home() {
     "success" | "error"
   >("success");
   const backupInputRef = useRef<HTMLInputElement>(null);
+  const lastAlertedVehiclePlateConflictRef = useRef<string | null>(null);
   const [registrationError, setRegistrationError] = useState("");
   const [registrationValidationError, setRegistrationValidationError] =
     useState("");
@@ -864,9 +977,11 @@ export default function Home() {
       (!vehicleBillingTimingFilter ||
         payerVehicle?.billingTiming === vehicleBillingTimingFilter) &&
       (!vehicleManagementPeriodFilter ||
-        vehicle.managementPeriod === vehicleManagementPeriodFilter) &&
+        (vehicle.isRandomSchedule !== true &&
+          vehicle.managementPeriod === vehicleManagementPeriodFilter)) &&
       (!vehicleWashFrequencyFilter ||
-        vehicle.washFrequency === vehicleWashFrequencyFilter) &&
+        (vehicle.isRandomSchedule !== true &&
+          vehicle.washFrequency === vehicleWashFrequencyFilter)) &&
       (!vehicleServiceFilter || vehicle.service === vehicleServiceFilter) &&
       (!vehicleStatusFilter ||
         (vehicleStatusFilter === "active"
@@ -916,6 +1031,29 @@ export default function Home() {
     vehicles,
     editingVehicleId,
   );
+  const vehiclePlateConflictAlertKey =
+    isCreatingVehicle &&
+    !editingVehicleId &&
+    vehiclePlateConflict?.matchType === "exact"
+      ? `${form.plate.replace(/[\s-]/g, "").toLocaleUpperCase()}:${vehiclePlateConflict.existingPlate.replace(/[\s-]/g, "").toLocaleUpperCase()}`
+      : "";
+  const vehiclePlateConflictAlertMessage = vehiclePlateConflict
+    ? vehiclePlateConflictMessage(form.plate.trim(), vehiclePlateConflict)
+    : "";
+  useEffect(() => {
+    if (!vehiclePlateConflictAlertKey) {
+      lastAlertedVehiclePlateConflictRef.current = null;
+      return;
+    }
+    if (
+      lastAlertedVehiclePlateConflictRef.current ===
+      vehiclePlateConflictAlertKey
+    ) {
+      return;
+    }
+    lastAlertedVehiclePlateConflictRef.current = vehiclePlateConflictAlertKey;
+    setRegistrationValidationError(vehiclePlateConflictAlertMessage);
+  }, [vehiclePlateConflictAlertKey, vehiclePlateConflictAlertMessage]);
   const payerVehicleSearchTerm = payerVehicleSearch
     .trim()
     .toLocaleLowerCase()
@@ -978,7 +1116,7 @@ export default function Home() {
     }
     const backup = {
       format: VEHICLE_BACKUP_FORMAT,
-      version: 5,
+      version: 6,
       exportedAt: new Date().toISOString(),
       vehicles,
       vehicleWashRecords,
@@ -1035,7 +1173,8 @@ export default function Home() {
           backup.version !== 2 &&
           backup.version !== 3 &&
           backup.version !== 4 &&
-          backup.version !== 5) ||
+          backup.version !== 5 &&
+          backup.version !== 6) ||
         !isArrayOf(backup.vehicles, isVehicleBackupEntry) ||
         backup.vehicles.length === 0 ||
         backup.vehicles.length > 1000
@@ -1057,7 +1196,8 @@ export default function Home() {
         backup.version === 2 ||
         backup.version === 3 ||
         backup.version === 4 ||
-        backup.version === 5
+        backup.version === 5 ||
+        backup.version === 6
       ) {
         if (
           !isArrayOf(backup.vehicleWashRecords, isVehicleWashRecordBackupEntry) ||
@@ -1079,13 +1219,21 @@ export default function Home() {
         }
         backupWashRecords = backup.vehicleWashRecords;
         backupPostponements = backup.vehiclePostponements;
-        backupMemos = backup.vehicleWashMemos;
+        backupMemos = backup.vehicleWashMemos.map((memo) => ({
+          ...memo,
+          memo: "",
+          specialNote: combineWashMemoText(
+            memo.memo,
+            memo.specialNote ?? "",
+          ),
+        }));
         backupReschedules = backup.vehicleWashReschedules;
         backupHorizons = backup.vehicleScheduleHorizons;
         if (
           backup.version === 3 ||
           backup.version === 4 ||
-          backup.version === 5
+          backup.version === 5 ||
+          backup.version === 6
         ) {
           const cancellationEntries = backup.vehicleWashCancellations;
           if (
@@ -1098,14 +1246,18 @@ export default function Home() {
           }
           backupCancellations = cancellationEntries;
         }
-        if (backup.version === 4 || backup.version === 5) {
+        if (
+          backup.version === 4 ||
+          backup.version === 5 ||
+          backup.version === 6
+        ) {
           const additionEntries = backup.vehicleWashAdditions;
           if (!isArrayOf(additionEntries, isVehicleWashAdditionBackupEntry)) {
             throw new Error("백업의 일정 추가 정보 형식이 올바르지 않습니다.");
           }
           backupAdditions = additionEntries;
         }
-        if (backup.version === 5) {
+        if (backup.version === 5 || backup.version === 6) {
           const serviceOverrideEntries = backup.vehicleWashServiceOverrides;
           if (
             !isArrayOf(
@@ -1327,9 +1479,13 @@ export default function Home() {
       }
       for (const [index, memo] of backupMemos.entries()) {
         await applyBackupAction(
-          `세차 메모 복원 중 (${index + 1}/${backupMemos.length})`,
+          `특이 사항 복원 중 (${index + 1}/${backupMemos.length})`,
           () =>
-            api.setVehicleWashMemo(memo.vehicleId, memo.date, memo.memo),
+            api.setVehicleWashSpecialNote(
+              memo.vehicleId,
+              memo.date,
+              memo.specialNote,
+            ),
         );
       }
       for (const [index, cancellation] of backupCancellations.entries()) {
@@ -1421,36 +1577,76 @@ export default function Home() {
         )
       : [linkedVehicle];
   }, [editingVehicleId, form.payerVehicleId, vehicles]);
+  const bundleRecurringVehicles = selectedBundleVehicles.filter(
+    (vehicle) => vehicle.isRandomSchedule !== true,
+  );
+  const includeCurrentVehicleInBundleTotal =
+    selectedBundleVehicles.length === 0 || !form.isRandomSchedule;
   const estimatedBundleCosts = {
-    external: selectedBundleVehicles.reduce(
+    external: bundleRecurringVehicles.reduce(
       (total, vehicle) => total + vehicle.externalCost,
-      costInputNumber(form.externalCost),
+      includeCurrentVehicleInBundleTotal
+        ? costInputNumber(form.externalCost)
+        : 0,
     ),
-    interior: selectedBundleVehicles.reduce(
+    interior: bundleRecurringVehicles.reduce(
       (total, vehicle) => total + vehicle.interiorCost,
-      costInputNumber(form.interiorCost),
+      includeCurrentVehicleInBundleTotal
+        ? costInputNumber(form.interiorCost)
+        : 0,
     ),
-    discount: selectedBundleVehicles.reduce(
+    discount: bundleRecurringVehicles.reduce(
       (total, vehicle) => total + vehicle.discountCost,
-      costInputNumber(form.discountCost),
+      includeCurrentVehicleInBundleTotal
+        ? costInputNumber(form.discountCost)
+        : 0,
     ),
   };
-  const estimatedBundleCost =
-    estimatedBundleCosts.external +
-    estimatedBundleCosts.interior -
-    estimatedBundleCosts.discount;
   const estimatedVehicleNetCost =
     costInputNumber(form.externalCost) +
     costInputNumber(form.interiorCost) -
     costInputNumber(form.discountCost);
+  const estimatedVehiclePeriodNetCost =
+    estimatedVehicleNetCost *
+    managementPeriodCostMultiplier(
+      form.managementPeriod,
+      form.isRandomSchedule,
+    );
+  const estimatedBundleNetCost =
+    (includeCurrentVehicleInBundleTotal ? estimatedVehiclePeriodNetCost : 0) +
+    bundleRecurringVehicles.reduce(
+      (total, vehicle) => total + vehicleNetCost(vehicle),
+      0,
+    );
   const estimatedVehicleVat = form.vatApplicable
-    ? Math.round(estimatedVehicleNetCost / 10)
+    ? Math.round(estimatedVehiclePeriodNetCost / 10)
     : 0;
-  const estimatedBundleVat = selectedBundleVehicles.reduce(
+  const separatelyChargedRandomVehicles = [
+    ...selectedBundleVehicles
+      .filter((vehicle) => vehicle.isRandomSchedule === true)
+      .map((vehicle) => ({
+        id: vehicle.id,
+        plate: formatVehiclePlate(vehicle.plate),
+        total: vehicleTotalCost(vehicle),
+      })),
+    ...(form.isRandomSchedule && selectedBundleVehicles.length > 0
+      ? [
+          {
+            id: "current",
+            plate: formatVehiclePlate(form.plate) || "현재 차량",
+            total: estimatedVehiclePeriodNetCost + estimatedVehicleVat,
+          },
+        ]
+      : []),
+  ];
+  const estimatedBundleVat = bundleRecurringVehicles.reduce(
     (total, vehicle) => total + vehicleVatCost(vehicle),
-    estimatedVehicleVat,
+    includeCurrentVehicleInBundleTotal ? estimatedVehicleVat : 0,
   );
-  const estimatedBundleTotal = estimatedBundleCost + estimatedBundleVat;
+  const estimatedBundleVehicleCount =
+    bundleRecurringVehicles.length +
+    (includeCurrentVehicleInBundleTotal ? 1 : 0);
+  const estimatedBundleTotal = estimatedBundleNetCost + estimatedBundleVat;
 
   const pendingBundleVehicles = useMemo(() => {
     const linkedVehicle = vehicles.find(
@@ -1488,11 +1684,7 @@ export default function Home() {
       ...current,
       weekdays: current.weekdays.includes(day)
         ? current.weekdays.filter((item) => item !== day)
-        : [...current.weekdays, day].sort(
-            (a, b) =>
-              WEEKDAYS.findIndex((item) => item.short === a) -
-              WEEKDAYS.findIndex((item) => item.short === b),
-          ),
+        : sortWeekdaysSundayFirst([...current.weekdays, day]),
     }));
   }
 
@@ -1545,6 +1737,7 @@ export default function Home() {
       taxInvoiceEmail: vehicle.taxInvoiceEmail,
       managementPeriod: vehicle.managementPeriod,
       washFrequency: vehicle.washFrequency,
+      isRandomSchedule: vehicle.isRandomSchedule === true,
       weekdays: [...vehicle.weekdays],
       startDate: vehicle.startDate,
       service: vehicle.service,
@@ -1574,7 +1767,7 @@ export default function Home() {
     }
     if (
       !window.confirm(
-        `${vehicle.plate} 차량을 삭제할까요? 해당 차량의 세차 상태 기록도 함께 삭제됩니다.`,
+        `${formatVehiclePlate(vehicle.plate)} 차량을 삭제할까요? 해당 차량의 세차 상태 기록도 함께 삭제됩니다.`,
       )
     ) {
       return;
@@ -1606,7 +1799,9 @@ export default function Home() {
       setVehiclePostponements((current) =>
         current.filter((record) => record.vehicleId !== vehicle.id),
       );
-      setNotice(`${vehicle.plate} 차량과 세차 상태 기록을 삭제했습니다.`);
+      setNotice(
+        `${formatVehiclePlate(vehicle.plate)} 차량과 세차 상태 기록을 삭제했습니다.`,
+      );
       setNoticeType("success");
     } catch (error) {
       setNotice(errorMessage(error, "차량을 삭제하지 못했습니다."));
@@ -1618,8 +1813,21 @@ export default function Home() {
 
   function returnToVehicleList() {
     setForm(initialForm);
+    setSelectedVehicleApartments(
+      APARTMENTS.map((apartment) => apartment.value),
+    );
+    setVehicleSearch("");
+    setVehiclePaymentMethodFilter("");
+    setVehicleBillingTimingFilter("");
+    setVehicleManagementPeriodFilter("");
+    setVehicleWashFrequencyFilter("");
+    setVehicleServiceFilter("");
+    setVehicleStatusFilter("");
+    setDismissedVehicleSearchFallback("");
     setPayerVehicleSearch("");
     setEditingVehicleId(null);
+    setPendingVehicleRegistration(null);
+    setRegistrationError("");
     setRegistrationValidationError("");
     setNotice("");
     setIsCreatingVehicle(false);
@@ -1630,6 +1838,12 @@ export default function Home() {
     const externalCost = costInputNumber(form.externalCost);
     const interiorCost = costInputNumber(form.interiorCost);
     const discountCost = costInputNumber(form.discountCost);
+    const managementPeriod = form.isRandomSchedule
+      ? "fourWeeks"
+      : form.managementPeriod;
+    const washFrequency = form.isRandomSchedule
+      ? "weekly"
+      : form.washFrequency;
     const vehicleSize = form.vehicleSize;
     const existingVehicle = editingVehicleId
       ? vehicles.find((vehicle) => vehicle.id === editingVehicleId)
@@ -1715,7 +1929,7 @@ export default function Home() {
       );
       return;
     }
-    if (!form.weekdays.length) {
+    if (!form.isRandomSchedule && !form.weekdays.length) {
       showRegistrationValidationError("세차 요일을 하나 이상 선택해 주세요.");
       return;
     }
@@ -1723,11 +1937,11 @@ export default function Home() {
       showRegistrationValidationError("첫 세차 예정일을 선택해 주세요.");
       return;
     }
-    if (!form.managementPeriod) {
+    if (!isManagementPeriod(managementPeriod)) {
       showRegistrationValidationError("관리 주기를 선택해 주세요.");
       return;
     }
-    if (!form.washFrequency) {
+    if (!isWashFrequency(washFrequency)) {
       showRegistrationValidationError("세차 주기를 선택해 주세요.");
       return;
     }
@@ -1737,10 +1951,20 @@ export default function Home() {
     }
     if (
       form.service === "inside-out" &&
+      !form.isRandomSchedule &&
       !isInteriorWashesPerPeriod(form.interiorWashesPerPeriod)
     ) {
       showRegistrationValidationError(
         "관리 주기당 내부 세차 횟수를 선택해 주세요.",
+      );
+      return;
+    }
+    if (
+      (form.service === "inside-out" || form.service === "interior") &&
+      interiorCost <= 0
+    ) {
+      showRegistrationValidationError(
+        "내부 세차가 포함된 경우 내부 세차 비용을 입력해 주세요.",
       );
       return;
     }
@@ -1769,8 +1993,18 @@ export default function Home() {
     if (
       !selectedPayerVehicle &&
       form.billingTiming === "automatic_debit" &&
-      form.managementPeriod !== "monthly" &&
-      form.managementPeriod !== "twoMonths"
+      form.isRandomSchedule
+    ) {
+      showRegistrationValidationError(
+        "랜덤 세차 차량은 관리 주기가 없어 자동이체를 사용할 수 없습니다.",
+      );
+      return;
+    }
+    if (
+      !selectedPayerVehicle &&
+      form.billingTiming === "automatic_debit" &&
+      managementPeriod !== "monthly" &&
+      managementPeriod !== "twoMonths"
     ) {
       showRegistrationValidationError(
         "자동이체는 월 단위 또는 2개월 단위 관리 주기만 선택할 수 있습니다.",
@@ -1821,6 +2055,7 @@ export default function Home() {
     }
 
     const interiorWashesPerPeriod =
+      !form.isRandomSchedule &&
       form.service === "inside-out" &&
       isInteriorWashesPerPeriod(form.interiorWashesPerPeriod)
         ? form.interiorWashesPerPeriod
@@ -1866,9 +2101,10 @@ export default function Home() {
       taxInvoiceEmail: form.taxInvoiceRequired && !selectedPayerVehicle
         ? form.taxInvoiceEmail.trim()
         : "",
-      managementPeriod: form.managementPeriod,
-      washFrequency: form.washFrequency,
-      weekdays: form.weekdays,
+      managementPeriod,
+      washFrequency,
+      isRandomSchedule: form.isRandomSchedule,
+      weekdays: form.isRandomSchedule ? [] : form.weekdays,
       startDate: form.startDate,
       service: form.service,
       interiorWashesPerPeriod,
@@ -1900,7 +2136,9 @@ export default function Home() {
         setPayerVehicleSearch("");
         setEditingVehicleId(null);
         setIsCreatingVehicle(false);
-        setNotice(`${vehicle.plate} 차량 정보가 수정되었습니다.`);
+        setNotice(
+          `${formatVehiclePlate(vehicle.plate)} 차량 정보가 수정되었습니다.`,
+        );
         setNoticeType("success");
       } catch (error) {
         setNotice(errorMessage(error, "차량 정보를 수정하지 못했습니다."));
@@ -1942,7 +2180,9 @@ export default function Home() {
       setPayerVehicleSearch("");
       setPendingVehicleRegistration(null);
       setIsCreatingVehicle(false);
-      setNotice(`${savedVehicle.plate} 차량이 등록되었습니다.`);
+      setNotice(
+        `${formatVehiclePlate(savedVehicle.plate)} 차량이 등록되었습니다.`,
+      );
       setNoticeType("success");
     } catch (error) {
       setRegistrationError(
@@ -2116,25 +2356,84 @@ export default function Home() {
           ]
         : remaining;
     });
-    if (status === "postponed" && memo !== undefined) {
-        const normalizedMemo = memo.trim();
-        setVehicleWashMemos((current) => {
-          const remaining = current.filter(
-            (item) => item.vehicleId !== vehicleId || item.date !== date,
-          );
-          return normalizedMemo
-            ? [
-                {
-                  vehicleId,
-                  date,
-                  memo: normalizedMemo,
-                  updatedAt: saved.updatedAt,
-                },
-                ...remaining,
-              ]
-            : remaining;
-        });
+    if (
+      (status === "postponed" || status === "postponed_completed") &&
+      memo !== undefined
+    ) {
+      const normalizedMemo = memo.trim();
+      setVehicleWashMemos((current) => {
+        const remaining = current.filter(
+          (item) => item.vehicleId !== vehicleId || item.date !== date,
+        );
+        return normalizedMemo
+          ? [
+              {
+                vehicleId,
+                date,
+                memo: "",
+                specialNote: normalizedMemo,
+                updatedAt: saved.updatedAt,
+              },
+              ...remaining,
+            ]
+          : remaining;
+      });
     }
+    return saved;
+  }
+
+  async function handlePostponeVehicleWashSchedule(
+    vehicleId: string,
+    scheduledDate: string,
+    rescheduledDate: string,
+    status: VehiclePostponementStatus | null,
+    memo: string,
+  ) {
+    const saved = await api.postponeVehicleWashSchedule(
+      vehicleId,
+      scheduledDate,
+      rescheduledDate,
+      status,
+      memo,
+    );
+    setVehicleWashRecords((current) => [
+      ...current.filter((item) => item.vehicleId !== vehicleId),
+      ...saved.vehicleWashRecords,
+    ]);
+    setVehiclePostponements((current) => [
+      ...current.filter((item) => item.vehicleId !== vehicleId),
+      ...saved.vehiclePostponements,
+    ]);
+    setVehicleWashMemos((current) => [
+      ...current.filter((item) => item.vehicleId !== vehicleId),
+      ...saved.vehicleWashMemos,
+    ]);
+    setVehicleWashReschedules((current) => [
+      ...current.filter((item) => item.vehicleId !== vehicleId),
+      ...saved.vehicleWashReschedules,
+    ]);
+    setVehicleWashServiceOverrides((current) => [
+      ...current.filter((item) => item.vehicleId !== vehicleId),
+      ...saved.vehicleWashServiceOverrides,
+    ]);
+  }
+
+  async function handleSetVehicleWashSpecialNote(
+    vehicleId: string,
+    date: string,
+    specialNote: string,
+  ): Promise<VehicleWashMemo> {
+    const saved = await api.setVehicleWashSpecialNote(
+      vehicleId,
+      date,
+      specialNote,
+    );
+    setVehicleWashMemos((current) => [
+      ...(saved.memo || saved.specialNote ? [saved] : []),
+      ...current.filter(
+        (item) => item.vehicleId !== vehicleId || item.date !== date,
+      ),
+    ]);
     return saved;
   }
 
@@ -2211,12 +2510,14 @@ export default function Home() {
           item.vehicleId === vehicleId && memoSourceDates.has(item.date),
       );
       if (sourceMemos.length === 0) return current;
+      const movedNote = combineWashMemoText(
+        ...sourceMemos.flatMap((item) => [item.memo, item.specialNote]),
+      );
       const movedMemo: VehicleWashMemo = {
         ...sourceMemos[0],
         date: rescheduledDate,
-        memo: [...new Set(sourceMemos.map((item) => item.memo))]
-          .join("\n")
-          .trim(),
+        memo: "",
+        specialNote: movedNote,
         updatedAt: saved.updatedAt,
       };
       return [
@@ -2363,7 +2664,10 @@ export default function Home() {
               type="button"
               title={item.view ? undefined : "데모 준비 중"}
               onClick={() => {
-                if (item.view) setActiveView(item.view);
+                if (item.view) {
+                  if (item.view === "vehicles") returnToVehicleList();
+                  setActiveView(item.view);
+                }
                 setMobileMenuOpen(false);
               }}
               aria-current={item.view === activeView ? "page" : undefined}
@@ -2540,6 +2844,10 @@ export default function Home() {
                     handleExtendVehicleSchedulePeriod
                   }
                   onVehicleWashStatusChange={handleSetVehicleWashStatus}
+                  onVehicleWashPostpone={handlePostponeVehicleWashSchedule}
+                  onVehicleWashSpecialNoteChange={
+                    handleSetVehicleWashSpecialNote
+                  }
                 />
               )}
               <div className="content-grid">
@@ -2763,12 +3071,54 @@ export default function Home() {
 
               <VehicleFormSection
                 className="schedule-card"
-                description="관리 주기와 실제 세차 빈도를 각각 선택해 주세요."
+                description={
+                  form.isRandomSchedule
+                    ? "랜덤 세차 차량은 시작일 일정 한 건만 등록하며, 이후 일정은 건별로 추가합니다."
+                    : "관리 주기와 실제 세차 빈도를 각각 선택해 주세요."
+                }
                 initiallyCollapsed={Boolean(editingVehicle)}
                 number="02"
-                title="관리 주기 및 세차 빈도"
+                title={
+                  form.isRandomSchedule
+                    ? "랜덤 세차 일정"
+                    : "관리 주기 및 세차 빈도"
+                }
               >
-
+                <label className="field random-schedule-option">
+                  <span className="field-label">일정 방식</span>
+                  <span className="vat-option">
+                    <input
+                      checked={form.isRandomSchedule}
+                      onChange={(event) =>
+                        setForm((current) => ({
+                          ...current,
+                          isRandomSchedule: event.target.checked,
+                          managementPeriod: event.target.checked
+                            ? ""
+                            : current.managementPeriod,
+                          washFrequency: event.target.checked
+                            ? ""
+                            : current.washFrequency,
+                          weekdays: event.target.checked
+                            ? []
+                            : current.weekdays,
+                          interiorWashesPerPeriod: event.target.checked
+                            ? ""
+                            : current.interiorWashesPerPeriod,
+                        }))
+                      }
+                      type="checkbox"
+                    />
+                    <span>랜덤 세차 (정기 주기 없이 일정 건별 관리)</span>
+                  </span>
+                  {form.isRandomSchedule && (
+                    <span className="field-caption">
+                      시작일에 일정 한 건을 등록합니다. 이후 세차 일정은 차량 일정 화면에서 직접 추가해 주세요.
+                    </span>
+                  )}
+                </label>
+                {!form.isRandomSchedule && (
+                  <>
                 <fieldset className="cycle-fieldset">
                   <legend className="field-label">관리 주기 (대분류) <em>*</em></legend>
                   <div className="cycle-options">
@@ -2835,7 +3185,7 @@ export default function Home() {
                 <fieldset className="weekday-fieldset">
                   <legend className="field-label">세차 요일 <em>*</em><span className="field-hint">복수 선택 가능</span></legend>
                   <div className="weekday-options">
-                    {WEEKDAYS.map((day) => {
+                    {CALENDAR_WEEKDAYS.map((day) => {
                       const selected = form.weekdays.includes(day.short);
                       return (
                         <button
@@ -2852,11 +3202,17 @@ export default function Home() {
                   </div>
                   <span className="field-caption">선택한 요일에 정기 세차 일정이 생성됩니다.</span>
                 </fieldset>
+                  </>
+                )}
 
                 <div className="schedule-extra">
                   <label className="field">
                     <span className="field-label">
-                      {form.washFrequency === "monthly" ? "월간 기준일" : "첫 세차 예정일"} <em>*</em>
+                      {form.isRandomSchedule
+                        ? "시작일 일정 날짜"
+                        : form.washFrequency === "monthly"
+                          ? "월간 기준일"
+                          : "첫 세차 예정일"} <em>*</em>
                     </span>
                     <input
                       name="startDate"
@@ -2867,7 +3223,9 @@ export default function Home() {
                     />
                   </label>
                   <label className="field">
-                    <span className="field-label">정기 세차 종류 <em>*</em></span>
+                    <span className="field-label">
+                      {form.isRandomSchedule ? "기본 세차 종류" : "정기 세차 종류"} <em>*</em>
+                    </span>
                     <select
                       name="service"
                       required
@@ -2896,7 +3254,7 @@ export default function Home() {
                     </select>
                   </label>
                 </div>
-                {form.service === "inside-out" && (
+                {form.service === "inside-out" && !form.isRandomSchedule && (
                   <label className="field interior-washes-per-period-field">
                     <span className="field-label">
                       관리 주기당 내부 세차 횟수 <em>*</em>
@@ -2919,11 +3277,11 @@ export default function Home() {
                       <option value="2">2회</option>
                     </select>
                     <span className="field-caption">
-                      {managementPeriodLabel(form.managementPeriod)}마다 진행할 내부 세차 횟수입니다.
+                      {managementPeriodLabel(form.managementPeriod, form.isRandomSchedule)}마다 진행할 내부 세차 횟수입니다.
                     </span>
                   </label>
                 )}
-                {form.washFrequency === "monthly" && (
+                {form.washFrequency === "monthly" && !form.isRandomSchedule && (
                   <p className="field-caption schedule-shift-hint">
                     {adjustMonthlyWashDate(form.startDate) !== form.startDate
                       ? `선택한 날짜(${form.startDate})가 금·토요일이므로 첫 세차는 ${adjustMonthlyWashDate(form.startDate)}(목요일)에 진행합니다.`
@@ -2932,7 +3290,9 @@ export default function Home() {
                 )}
                 {form.service === "inside-out" && (
                   <span className="field-caption service-caption">
-                    1회는 첫 외부 세차일, 2회는 첫·중간 외부 세차일에 배정합니다. 외부 세차 일정이 부족하면 가능한 날짜에만 배정됩니다.
+                    {form.isRandomSchedule
+                      ? "랜덤 일정은 등록한 일정마다 외부+내부 세차로 처리됩니다. 필요하면 각 일정에서 종류를 변경할 수 있습니다."
+                      : "1회는 첫 외부 세차일, 2회는 첫·중간 외부 세차일에 배정합니다. 외부 세차 일정이 부족하면 가능한 날짜에만 배정됩니다."}
                   </span>
                 )}
                 {form.service === "interior" && (
@@ -2946,7 +3306,9 @@ export default function Home() {
               <VehicleFormSection
                 className="vehicle-cost-card"
                 description={
-                  editingVehicle
+                  form.isRandomSchedule
+                    ? "랜덤 세차 차량은 비용을 1회 세차 기준으로 입력합니다."
+                    : editingVehicle
                     ? "관리 주기와 관계없이 비용은 1개월(4주) 기준으로 입력합니다."
                     : "비용은 1개월(4주) 기준으로 입력하고, 가족 묶음 합계를 함께 계산합니다."
                 }
@@ -3041,7 +3403,7 @@ export default function Home() {
                                   editingVehicle.billingGroupId &&
                                 vehicle.id !== editingVehicle.id,
                             )
-                            .map((vehicle) => `${vehicle.plate} · ${vehicle.model}`)
+                            .map((vehicle) => `${formatVehiclePlate(vehicle.plate)} · ${vehicle.model}`)
                             .join(", ") || "연결된 차량 없음"
                         : "연결 없음"}
                     </strong>
@@ -3053,26 +3415,50 @@ export default function Home() {
 
                 <div className="cost-total-preview">
                   <div>
-                    <span>이 차량 세차 소계</span>
-                    <strong>{formatWon(estimatedVehicleNetCost)}</strong>
+                    <span>
+                      이 차량 세차 소계 ({vehicleCostBasisLabel({
+                        managementPeriod: form.managementPeriod || "fourWeeks",
+                        isRandomSchedule: form.isRandomSchedule,
+                      })} 기준)
+                    </span>
+                    <strong>{formatWon(estimatedVehiclePeriodNetCost)}</strong>
                   </div>
                   <div>
-                    <span>이 차량 부가세</span>
+                    <span>
+                      이 차량 부가세 ({vehicleCostBasisLabel({
+                        managementPeriod: form.managementPeriod || "fourWeeks",
+                        isRandomSchedule: form.isRandomSchedule,
+                      })} 기준)
+                    </span>
                     <strong>{formatWon(estimatedVehicleVat)}</strong>
                   </div>
                   <div className="cost-total-preview-final">
                     <span>
                       {selectedBundleVehicles.length
-                        ? `가족 묶음 포함 합계 (${selectedBundleVehicles.length + 1}대)`
-                        : "최종 결제 금액"}
+                        ? `정기 차량 묶음 합계 (${estimatedBundleVehicleCount}대)`
+                        : `최종 결제 금액 (${vehicleCostBasisLabel({
+                            managementPeriod: form.managementPeriod || "fourWeeks",
+                            isRandomSchedule: form.isRandomSchedule,
+                          })} 기준)`}
                     </span>
                     <strong>{formatWon(estimatedBundleTotal)}</strong>
                   </div>
                   <small>
-                    외부 {formatWon(estimatedBundleCosts.external)} · 내부{" "}
+                    기본 입력 합계: 외부 {formatWon(estimatedBundleCosts.external)} · 내부{" "}
                     {formatWon(estimatedBundleCosts.interior)} · 할인{" "}
                     {formatWon(estimatedBundleCosts.discount)}
                   </small>
+                  {separatelyChargedRandomVehicles.length > 0 && (
+                    <small>
+                      랜덤 차량별 별도 비용 (묶음 합계 제외):{" "}
+                      {separatelyChargedRandomVehicles.map((item, index) => (
+                        <span key={item.id}>
+                          {index > 0 ? " · " : ""}
+                          {item.plate} {formatWon(item.total)}
+                        </span>
+                      ))}
+                    </small>
+                  )}
                 </div>
               </VehicleFormSection>
 
@@ -3105,7 +3491,7 @@ export default function Home() {
                     <div className="payer-vehicle-selection">
                       <span>결제 차량</span>
                       <strong>
-                        {selectedPayerVehicle.plate} ·{" "}
+                        {formatVehiclePlate(selectedPayerVehicle.plate)} ·{" "}
                         {formatPhoneNumber(selectedPayerPhone)}
                       </strong>
                       <button
@@ -3141,7 +3527,7 @@ export default function Home() {
                             }}
                             type="button"
                           >
-                            <strong>{vehicle.plate}</strong>
+                            <strong>{formatVehiclePlate(vehicle.plate)}</strong>
                             <span>
                               {vehicle.model} ·{" "}
                               {formatPhoneNumber(
@@ -3215,11 +3601,23 @@ export default function Home() {
                     >
                       <option value="">선불/후불/자동이체를 선택해 주세요</option>
                       {BILLING_TIMINGS.map((timing) => (
-                        <option key={timing.value} value={timing.value}>
+                        <option
+                          disabled={
+                            form.isRandomSchedule &&
+                            timing.value === "automatic_debit"
+                          }
+                          key={timing.value}
+                          value={timing.value}
+                        >
                           {timing.label}
                         </option>
                       ))}
                     </select>
+                    {form.isRandomSchedule && (
+                      <span className="field-caption">
+                        랜덤 세차는 관리 주기가 없어 자동이체를 사용할 수 없습니다.
+                      </span>
+                    )}
                   </label>
                 </div>
 
@@ -3352,7 +3750,9 @@ export default function Home() {
                   <div className="car-illustration">
                     <Icon name="car" size={48} />
                   </div>
-                  <strong>{form.plate || "차량 번호"}</strong>
+                  <strong>
+                    {form.plate ? formatVehiclePlate(form.plate) : "차량 번호"}
+                  </strong>
                   <span>{form.model || "차량 모델을 입력해 주세요"}</span>
                 </div>
                 <div className="preview-divider" />
@@ -3360,14 +3760,24 @@ export default function Home() {
                   <span className="detail-icon"><Icon name="clock" size={17} /></span>
                   <div>
                     <small>관리 기준 (대분류)</small>
-                    <strong>{managementPeriodLabel(form.managementPeriod)}</strong>
+                    <strong>
+                      {managementPeriodLabel(
+                        form.managementPeriod,
+                        form.isRandomSchedule,
+                      )}
+                    </strong>
                   </div>
                 </div>
                 <div className="preview-detail">
                   <span className="detail-icon"><Icon name="calendar" size={17} /></span>
                   <div>
                     <small>세차 주기 (소분류)</small>
-                    <strong>{washFrequencyLabel(form.washFrequency)}</strong>
+                    <strong>
+                      {washFrequencyLabel(
+                        form.washFrequency,
+                        form.isRandomSchedule,
+                      )}
+                    </strong>
                   </div>
                 </div>
                 <div className="preview-detail">
@@ -3385,7 +3795,13 @@ export default function Home() {
                   <span className="detail-icon"><Icon name="calendar" size={17} /></span>
                   <div>
                     <small>세차 요일</small>
-                    <strong>{form.weekdays.length ? form.weekdays.map((day) => `${day}요일`).join(", ") : "요일을 선택해 주세요"}</strong>
+                    <strong>
+                      {form.isRandomSchedule
+                        ? "건별 일정"
+                        : form.weekdays.length
+                          ? sortWeekdaysSundayFirst(form.weekdays).map((day) => `${day}요일`).join(", ")
+                          : "요일을 선택해 주세요"}
+                    </strong>
                   </div>
                 </div>
                 <div className="preview-detail">
@@ -3394,6 +3810,7 @@ export default function Home() {
                     <small>첫 세차 예정일</small>
                     <strong>
                       {formatDate(
+                        !form.isRandomSchedule &&
                         form.washFrequency === "monthly"
                           ? adjustMonthlyWashDate(form.startDate)
                           : form.startDate,
@@ -3403,9 +3820,15 @@ export default function Home() {
                 </div>
                 <div className="next-visit">
                   <span className="next-visit-dot" />
-                  <span>가장 가까운 선택 요일</span>
+                  <span>
+                    {form.isRandomSchedule
+                      ? "정기 다음 일정"
+                      : "가장 가까운 선택 요일"}
+                  </span>
                   <strong>
-                    {nextWash
+                    {form.isRandomSchedule
+                      ? "직접 추가"
+                      : nextWash
                       ? new Intl.DateTimeFormat("ko-KR", { month: "short", day: "numeric" }).format(nextWash)
                       : "요일 선택 후 표시"}
                   </strong>
@@ -3677,19 +4100,19 @@ export default function Home() {
                                 (item) => item.id === payerVehicleId,
                               ) ?? vehicle
                             : vehicle;
+                          const bundleCostVehicles = vehicles.filter(
+                            (item) =>
+                              item.billingGroupId === vehicle.billingGroupId &&
+                              item.isRandomSchedule !== true,
+                          );
                           const bundleCost =
-                            payerVehicleId === vehicle.id
-                              ? vehicles
-                                  .filter(
-                                    (item) =>
-                                      item.billingGroupId ===
-                                      vehicle.billingGroupId,
-                                  )
-                                  .reduce(
-                                    (total, item) =>
-                                      total + vehicleTotalCost(item),
-                                    0,
-                                  )
+                            payerVehicleId === vehicle.id &&
+                            bundleCostVehicles.length > 0
+                              ? bundleCostVehicles.reduce(
+                                  (total, item) =>
+                                    total + vehicleTotalCost(item),
+                                  0,
+                                )
                               : null;
                           return (
                             <article
@@ -3697,7 +4120,7 @@ export default function Home() {
                               key={vehicle.id}
                             >
                               <button
-                                aria-label={`${vehicle.plate} 정보 수정`}
+                                aria-label={`${formatVehiclePlate(vehicle.plate)} 정보 수정`}
                                 className="vehicle-management-row-main"
                                 onClick={() => beginVehicleEdit(vehicle)}
                                 type="button"
@@ -3707,7 +4130,7 @@ export default function Home() {
                                 </span>
                                 <span className="vehicle-main">
                                   <strong className={vehiclePlateClassName(vehicle.plate)}>
-                                    {vehicle.plate}
+                                    {formatVehiclePlate(vehicle.plate)}
                                     {groupVehicles.length > 0 && (
                                       <span className="vehicle-bundle-plates">
                                         {" "}
@@ -3739,10 +4162,11 @@ export default function Home() {
                                       .join(" · ")}
                                   </span>
                                   <small className="vehicle-cost-summary">
-                                    차량 {formatWon(vehicleTotalCost(vehicle))}
+                                    {vehicleCostBasisLabel(vehicle)} 기준{" "}
+                                    {formatWon(vehicleTotalCost(vehicle))}
                                     {vehicle.vatApplicable ? " (부가세 포함)" : ""}
                                     {bundleCost !== null
-                                      ? ` · 묶음 전체 ${formatWon(bundleCost)}`
+                                      ? ` · 정기 묶음 합계 ${formatWon(bundleCost)}`
                                       : ""}
                                   </small>
                                 </span>
@@ -3757,7 +4181,7 @@ export default function Home() {
                               </button>
                               <div className="vehicle-row-actions">
                                 <button
-                                  aria-label={`${vehicle.plate} 차량 삭제`}
+                                  aria-label={`${formatVehiclePlate(vehicle.plate)} 차량 삭제`}
                                   className="vehicle-delete-button"
                                   disabled={deletingVehicleId === vehicle.id}
                                   onClick={() => void handleDeleteVehicle(vehicle)}
@@ -3852,6 +4276,10 @@ export default function Home() {
                 handleExtendVehicleSchedulePeriod
               }
               onVehicleWashStatusChange={handleSetVehicleWashStatus}
+              onVehicleWashPostpone={handlePostponeVehicleWashSchedule}
+              onVehicleWashSpecialNoteChange={
+                handleSetVehicleWashSpecialNote
+              }
               onVehicleEdit={openVehicleEditor}
             />
           ) : activeView === "backup" ? (
@@ -3934,7 +4362,7 @@ export default function Home() {
                     </span>
                   </article>
                   <article>
-                    <strong>세차 메모</strong>
+                    <strong>특이 사항</strong>
                     <span>{vehicleWashMemos.length}건</span>
                   </article>
                   <article>
@@ -4057,6 +4485,36 @@ function VehicleFormSection({
   );
 }
 
+function WashMemoDisplay({
+  dateLabel,
+  label,
+  memo,
+  onEdit,
+}: {
+  dateLabel: string;
+  label: string;
+  memo: string;
+  onEdit: () => void;
+}) {
+  const hasMemo = Boolean(memo.trim());
+  return (
+    <div className="wash-memo-display">
+      <strong className="wash-memo-label">{label}</strong>
+      <span className="wash-memo-text">
+        {hasMemo ? memo : "입력된 내용 없음"}
+      </span>
+      <button
+        aria-label={`${dateLabel} ${label} ${hasMemo ? "수정" : "입력"}`}
+        className="wash-memo-edit"
+        onClick={onEdit}
+        type="button"
+      >
+        {hasMemo ? "수정" : "입력"}
+      </button>
+    </div>
+  );
+}
+
 function VehicleEditSchedulePanel({
   vehicle,
   isActive,
@@ -4074,6 +4532,8 @@ function VehicleEditSchedulePanel({
   onVehicleScheduleAdd,
   onVehicleSchedulePeriodExtend,
   onVehicleWashStatusChange,
+  onVehicleWashPostpone,
+  onVehicleWashSpecialNoteChange,
 }: {
   vehicle: Vehicle;
   isActive: boolean;
@@ -4112,6 +4572,18 @@ function VehicleEditSchedulePanel({
     status: VehicleWashStatus,
     memo?: string,
   ) => Promise<VehicleWashStatusResult>;
+  onVehicleWashPostpone: (
+    vehicleId: string,
+    scheduledDate: string,
+    rescheduledDate: string,
+    status: VehiclePostponementStatus | null,
+    memo: string,
+  ) => Promise<void>;
+  onVehicleWashSpecialNoteChange: (
+    vehicleId: string,
+    date: string,
+    specialNote: string,
+  ) => Promise<VehicleWashMemo>;
 }) {
   const [scheduleAddDate, setScheduleAddDate] = useState("");
   const [scheduleDateRange, setScheduleDateRange] = useState(() =>
@@ -4126,6 +4598,9 @@ function VehicleEditSchedulePanel({
   const [selectedScheduleDate, setSelectedScheduleDate] = useState(() =>
     localDateString(new Date()),
   );
+  const [scheduleDateDrafts, setScheduleDateDrafts] = useState<
+    Record<string, string>
+  >({});
   const [pendingScheduleKey, setPendingScheduleKey] = useState<string | null>(
     null,
   );
@@ -4136,6 +4611,11 @@ function VehicleEditSchedulePanel({
     "add" | "extend" | null
   >(null);
   const [postponementDate, setPostponementDate] = useState<string | null>(null);
+  const [scheduleMemoKind, setScheduleMemoKind] =
+    useState<"postponement" | "special-note">("postponement");
+  const [postponementStatus, setPostponementStatus] =
+    useState<VehiclePostponementStatus>("postponed");
+  const [postponementDateDraft, setPostponementDateDraft] = useState("");
   const [postponementMemoDraft, setPostponementMemoDraft] = useState("");
   const [postponementMemoError, setPostponementMemoError] = useState("");
   const [isSavingPostponementMemo, setIsSavingPostponementMemo] =
@@ -4153,7 +4633,10 @@ function VehicleEditSchedulePanel({
   const endTimestamp = new Date(
     `${dateRange.endDate}T00:00:00.000Z`,
   ).getTime();
-  const scheduleThroughDate = vehicleScheduleHorizon?.throughDate;
+  const scheduleThroughDate = effectiveVehicleScheduleHorizon(
+    vehicle,
+    vehicleScheduleHorizon,
+  ).throughDate;
   const reschedules = vehicleWashReschedules.filter(
     (item) => item.vehicleId === vehicle.id,
   );
@@ -4193,7 +4676,7 @@ function VehicleEditSchedulePanel({
   const postponementsByDate = new Map(
     postponements.map((item) => [item.date, item]),
   );
-  const memosByDate = new Map(memos.map((item) => [item.date, item.memo]));
+  const memosByDate = new Map(memos.map((item) => [item.date, item]));
   const dates = new Set([
     ...records.map((item) => item.date),
     ...postponements.map((item) => item.date),
@@ -4258,17 +4741,98 @@ function VehicleEditSchedulePanel({
       );
       const canChangeService =
         isScheduled && vehicle.service !== "premium";
+      const memo = memosByDate.get(date);
       return {
         canChangeService,
         canDelete: isScheduled,
         canReschedule: isScheduled,
         date,
+        isScheduled,
         service,
-        memo: memosByDate.get(date) ?? "",
+        memo: vehicleWashMemoText(memo),
         scheduledDate: reschedule?.scheduledDate ?? date,
         status,
       };
     });
+  const managementPeriodErrors = new Map<string, string>();
+  if (vehicle.isRandomSchedule !== true) {
+    const visiblePeriodEnds = new Set(
+      entries
+        .filter((entry) => entry.isScheduled)
+        .map((entry) =>
+          getManagementPeriodRange(vehicle, entry.date)?.endDate,
+        )
+        .filter((endDate): endDate is string => Boolean(endDate)),
+    );
+    for (const periodEndDate of visiblePeriodEnds) {
+      const period = getManagementPeriodRange(vehicle, periodEndDate);
+      if (!period) continue;
+      const scheduledDates: string[] = [];
+      for (
+        let timestamp = new Date(
+          `${period.startDate}T00:00:00.000Z`,
+        ).getTime();
+        timestamp <=
+        new Date(`${period.endDate}T00:00:00.000Z`).getTime();
+        timestamp += 24 * 60 * 60 * 1000
+      ) {
+        const date = new Date(timestamp).toISOString().slice(0, 10);
+        if (
+          isVehicleScheduledOnDate(
+            scheduledVehicle,
+            date,
+            reschedules,
+            scheduleThroughDate,
+            cancellations,
+            additions,
+          )
+        ) {
+          scheduledDates.push(date);
+        }
+      }
+      if (!scheduledDates.length) continue;
+
+      const countServices = (serviceOverridesForPeriod: VehicleWashServiceOverride[]) =>
+        scheduledDates.reduce(
+          (counts, date) => {
+            const service = getVehicleWashServiceOnDate(
+              scheduledVehicle,
+              date,
+              reschedules,
+              scheduleThroughDate,
+              cancellations,
+              additions,
+              serviceOverridesForPeriod,
+            );
+            if (service !== "interior") counts.exterior += 1;
+            if (service === "inside-out" || service === "interior") {
+              counts.interior += 1;
+            }
+            return counts;
+          },
+          { exterior: 0, interior: 0 },
+        );
+      const expectedCounts = countServices([]);
+      const actualCounts = countServices(serviceOverrides);
+      if (
+        actualCounts.exterior !== expectedCounts.exterior ||
+        actualCounts.interior !== expectedCounts.interior
+      ) {
+        managementPeriodErrors.set(
+          scheduledDates[scheduledDates.length - 1],
+          `관리 주기 세차 횟수가 설정과 다릅니다. 외부 ${actualCounts.exterior}회(기준 ${expectedCounts.exterior}회), 내부 ${actualCounts.interior}회(기준 ${expectedCounts.interior}회)입니다.`,
+        );
+      }
+    }
+  }
+  const scheduleMemoEntry = entries.find(
+    (entry) => entry.date === postponementDate,
+  );
+  const isEditingScheduleMemo =
+    scheduleMemoKind === "special-note"
+      ? Boolean(scheduleMemoEntry?.memo.trim())
+      : scheduleMemoEntry?.status === "postponed" ||
+        scheduleMemoEntry?.status === "postponed_completed";
   const calendarMonthDate = new Date(
     `${visibleScheduleMonth}-01T00:00:00.000Z`,
   );
@@ -4277,7 +4841,7 @@ function VehicleEditSchedulePanel({
   const calendarDayCount = new Date(
     Date.UTC(calendarYear, calendarMonth + 1, 0),
   ).getUTCDate();
-  const calendarStartOffset = (calendarMonthDate.getUTCDay() + 6) % 7;
+  const calendarStartOffset = calendarMonthDate.getUTCDay();
   const calendarCellCount =
     Math.ceil((calendarStartOffset + calendarDayCount) / 7) * 7;
   const calendarEntryByDate = new Map(
@@ -4287,19 +4851,22 @@ function VehicleEditSchedulePanel({
   const lastCalendarMonth = dateRange.endDate.slice(0, 7);
   const canExtendSchedulePeriod =
     isActive &&
-    Boolean(scheduleThroughDate) &&
-    todayDate >= (scheduleThroughDate ?? "");
+    vehicle.isRandomSchedule !== true &&
+    Boolean(scheduleThroughDate);
   const weekdaySummary =
     vehicle.washFrequency === "monthly"
       ? "매월"
       : vehicle.weekdays.length
-        ? vehicle.weekdays.map((day) => `${day}요일`).join(", ")
+        ? sortWeekdaysSundayFirst(vehicle.weekdays).map((day) => `${day}요일`).join(", ")
         : "요일 미설정";
-  const scheduleSummary = [
-    washFrequencyLabel(vehicle.washFrequency),
-    weekdaySummary,
-    managementPeriodLabel(vehicle.managementPeriod),
-  ].join(" · ");
+  const scheduleSummary =
+    vehicle.isRandomSchedule === true
+      ? "랜덤 세차 · 일정 건별 관리"
+      : [
+          washFrequencyLabel(vehicle.washFrequency),
+          weekdaySummary,
+          managementPeriodLabel(vehicle.managementPeriod),
+        ].join(" · ");
 
   function shiftVisibleScheduleMonth(months: number) {
     const nextMonth = new Date(
@@ -4335,35 +4902,59 @@ function VehicleEditSchedulePanel({
   async function changeScheduleDate(
     entry: (typeof entries)[number],
     rescheduledDate: string,
-  ) {
+  ): Promise<boolean> {
     if (
       !entry.canReschedule ||
       !rescheduledDate ||
       rescheduledDate === entry.date
     ) {
-      return;
+      return false;
     }
     const pendingKey = `${vehicle.id}:${entry.scheduledDate}`;
     setPendingScheduleKey(pendingKey);
     setNotice("");
     try {
-      await onVehicleWashReschedule(
-        vehicle.id,
-        entry.scheduledDate,
-        rescheduledDate,
-      );
+      if (rescheduledDate > entry.date) {
+        await onVehicleWashPostpone(
+          vehicle.id,
+          entry.scheduledDate,
+          rescheduledDate,
+          null,
+          entry.memo,
+        );
+      } else {
+        await onVehicleWashReschedule(
+          vehicle.id,
+          entry.scheduledDate,
+          rescheduledDate,
+        );
+      }
       setNotice(
         rescheduledDate === entry.scheduledDate
           ? "세차 일정을 원래 날짜로 되돌렸습니다."
-          : "세차 일정을 변경했습니다.",
+          : rescheduledDate > entry.date
+            ? "세차 일정을 연기했습니다."
+            : "세차 일정을 변경했습니다.",
       );
       setNoticeType("success");
+      return true;
     } catch (error) {
       setNotice(errorMessage(error, "세차 일정을 변경하지 못했습니다."));
       setNoticeType("error");
+      return false;
     } finally {
       setPendingScheduleKey(null);
     }
+  }
+
+  async function saveScheduleDateDraft(entry: (typeof entries)[number]) {
+    const selectedDate = scheduleDateDrafts[entry.date] ?? entry.date;
+    if (!(await changeScheduleDate(entry, selectedDate))) return;
+    setScheduleDateDrafts((current) => {
+      const next = { ...current };
+      delete next[entry.date];
+      return next;
+    });
   }
 
   async function changeScheduleService(
@@ -4438,34 +5029,95 @@ function VehicleEditSchedulePanel({
     status: VehicleWashStatus,
   ) {
     if (status === "postponed") {
-      setPostponementDate(entry.date);
-      setPostponementMemoDraft(
-        entry.status === "postponed" ||
-          entry.status === "postponed_completed"
-          ? entry.memo
-          : "",
-      );
-      setPostponementMemoError("");
+      openScheduleMemo(entry, "postponement");
       return;
     }
     void saveScheduleStatus(entry.date, status);
+  }
+
+  function openScheduleMemo(
+    entry: (typeof entries)[number],
+    kind: "postponement" | "special-note",
+  ) {
+    setScheduleMemoKind(kind);
+    if (kind === "postponement") {
+      setPostponementStatus(
+        entry.status === "postponed_completed"
+          ? "postponed_completed"
+          : "postponed",
+      );
+      setPostponementDateDraft(entry.date);
+    }
+    setPostponementDate(entry.date);
+    setPostponementMemoDraft(
+      entry.memo,
+    );
+    setPostponementMemoError("");
   }
 
   async function savePostponementMemo() {
     if (!postponementDate) return;
     setIsSavingPostponementMemo(true);
     setPostponementMemoError("");
-    const error = await saveScheduleStatus(
-      postponementDate,
-      "postponed",
-      postponementMemoDraft,
-    );
-    if (error) {
-      setPostponementMemoError(error);
-    } else {
-      setPostponementDate(null);
+    if (scheduleMemoKind === "special-note") {
+      try {
+        await onVehicleWashSpecialNoteChange(
+          vehicle.id,
+          postponementDate,
+          postponementMemoDraft,
+        );
+        setNotice(
+          isEditingScheduleMemo
+            ? "특이 사항을 수정했습니다."
+            : "특이 사항을 저장했습니다.",
+        );
+        setNoticeType("success");
+        setPostponementDate(null);
+      } catch (error) {
+        setPostponementMemoError(
+          errorMessage(error, "특이 사항을 저장하지 못했습니다."),
+        );
+      } finally {
+        setIsSavingPostponementMemo(false);
+      }
+      return;
     }
-    setIsSavingPostponementMemo(false);
+    try {
+      await onVehicleWashPostpone(
+        vehicle.id,
+        scheduleMemoEntry?.scheduledDate ?? postponementDate,
+        postponementDateDraft,
+        postponementStatus,
+        postponementMemoDraft,
+      );
+      if (postponementDateDraft !== postponementDate) {
+        const updatedRange = {
+          startDate:
+            scheduleDateRange.startDate > postponementDateDraft
+              ? postponementDateDraft
+              : scheduleDateRange.startDate,
+          endDate:
+            scheduleDateRange.endDate < postponementDateDraft
+              ? postponementDateDraft
+              : scheduleDateRange.endDate,
+        };
+        setSelectedScheduleDate(postponementDateDraft);
+        setVisibleScheduleMonth(postponementDateDraft.slice(0, 7));
+        setScheduleDateRange(updatedRange);
+        setScheduleDateRangeDraft(updatedRange);
+      }
+      setPostponementDate(null);
+      setNotice(
+        `${formatScheduleDate(postponementDateDraft)}로 세차 일정을 연기했습니다.`,
+      );
+      setNoticeType("success");
+    } catch (error) {
+      setPostponementMemoError(
+        errorMessage(error, "세차 일정을 연기하지 못했습니다."),
+      );
+    } finally {
+      setIsSavingPostponementMemo(false);
+    }
   }
 
   async function addSchedule() {
@@ -4522,7 +5174,8 @@ function VehicleEditSchedulePanel({
           </p>
         </div>
         <span className="vehicle-edit-schedule-plate">
-          {vehicle.plate}
+          <span>{vehicle.apartmentName}</span>
+          <strong>{formatVehiclePlate(vehicle.plate)}</strong>
         </span>
       </div>
       {notice && (
@@ -4564,12 +5217,12 @@ function VehicleEditSchedulePanel({
             </button>
           </div>
           <div className="vehicle-edit-schedule-calendar-grid">
-            {["월", "화", "수", "목", "금", "토", "일"].map((weekday) => (
+            {CALENDAR_WEEKDAYS.map((weekday) => (
               <span
                 className="vehicle-edit-schedule-calendar-weekday"
-                key={weekday}
+                key={weekday.short}
               >
-                {weekday}
+                {weekday.short}
               </span>
             ))}
             {Array.from({ length: calendarCellCount }, (_, index) => {
@@ -4668,6 +5321,18 @@ function VehicleEditSchedulePanel({
               </p>
             )}
             <div className="vehicle-edit-schedule-actions">
+              {vehicle.isRandomSchedule !== true && (
+                <button
+                  className="vehicle-edit-schedule-extend"
+                  disabled={!canExtendSchedulePeriod || pendingAction !== null}
+                  onClick={() => void extendSchedulePeriod()}
+                  type="button"
+                >
+                  {pendingAction === "extend"
+                    ? "추가 중..."
+                    : "다음 관리 주기 일정 추가"}
+                </button>
+              )}
               <label>
                 <span>세차 일정 한 건 추가</span>
                 <input
@@ -4688,53 +5353,70 @@ function VehicleEditSchedulePanel({
               >
                 {pendingAction === "add" ? "추가 중..." : "일정 추가"}
               </button>
-              <button
-                className="vehicle-edit-schedule-extend"
-                disabled={!canExtendSchedulePeriod || pendingAction !== null}
-                onClick={() => void extendSchedulePeriod()}
-                type="button"
-              >
-                {pendingAction === "extend"
-                  ? "추가 중..."
-                  : "다음 관리 주기 일정 추가"}
-              </button>
             </div>
-            {scheduleThroughDate && todayDate < scheduleThroughDate && (
-              <p className="vehicle-edit-schedule-hint">
-                관리 주기 일정은 현재 범위 종료일 이후에 추가할 수 있습니다.
-              </p>
-            )}
           </div>
           <div className="vehicle-edit-schedule-list">
             {entries.length ? (
               <div className="vehicle-edit-schedule-month-entries">
-                {entries.map((entry) => {
+                {entries.map((entry, index) => {
                   const pendingKey = `${vehicle.id}:${entry.scheduledDate}`;
                   const isPending = pendingScheduleKey === pendingKey;
                   const isFutureDate = entry.date > todayDate;
+                  const scheduleDateDraft = scheduleDateDrafts[entry.date];
+                  const periodEndDate =
+                    vehicle.isRandomSchedule === true
+                      ? null
+                      : getManagementPeriodEndDate(vehicle, entry.date);
+                  const previousPeriodEndDate =
+                    index === 0 || vehicle.isRandomSchedule === true
+                      ? null
+                      : getManagementPeriodEndDate(
+                          vehicle,
+                          entries[index - 1].date,
+                        );
+                  const startsManagementPeriod =
+                    index > 0 &&
+                    periodEndDate !== previousPeriodEndDate;
                   return (
-                    <div
-                      className={`vehicle-edit-schedule-entry${entry.date === selectedScheduleDate ? " vehicle-edit-schedule-entry-selected" : ""}`}
-                      key={entry.date}
-                    >
+                    <div className="vehicle-edit-schedule-entry-group" key={entry.date}>
+                      <div
+                        className={`vehicle-edit-schedule-entry${startsManagementPeriod ? " vehicle-edit-schedule-entry-period-start" : ""}${entry.date === selectedScheduleDate ? " vehicle-edit-schedule-entry-selected" : ""}`}
+                      >
                       {entry.canReschedule ? (
-                        <label className="vehicle-edit-schedule-date">
-                          <span className="visually-hidden">
-                            {formatScheduleDate(entry.date)} 일정 날짜 수정
-                          </span>
-                          <input
-                            aria-label={`${formatScheduleDate(entry.date)} 일정 날짜 수정`}
-                            disabled={pendingScheduleKey !== null}
-                            onChange={(event) =>
-                              void changeScheduleDate(
-                                entry,
-                                event.target.value,
-                              )
-                            }
-                            type="date"
-                            value={entry.date}
-                          />
-                        </label>
+                        <div className="vehicle-edit-schedule-date-control">
+                          <label className="vehicle-edit-schedule-date">
+                            <span className="visually-hidden">
+                              {formatScheduleDate(entry.date)} 일정 날짜 수정
+                            </span>
+                            <input
+                              aria-label={`${formatScheduleDate(entry.date)} 일정 날짜 수정`}
+                              disabled={pendingScheduleKey !== null}
+                              onChange={(event) => {
+                                const selectedDate = event.currentTarget.value;
+                                setScheduleDateDrafts((current) => ({
+                                  ...current,
+                                  [entry.date]: selectedDate,
+                                }));
+                              }}
+                              type="date"
+                              value={scheduleDateDraft ?? entry.date}
+                            />
+                          </label>
+                          {scheduleDateDraft &&
+                            scheduleDateDraft !== entry.date && (
+                              <button
+                                aria-label={`${formatScheduleDate(entry.date)} 변경한 일정 날짜 저장`}
+                                className="vehicle-edit-schedule-date-apply"
+                                disabled={pendingScheduleKey !== null}
+                                onClick={() =>
+                                  void saveScheduleDateDraft(entry)
+                                }
+                                type="button"
+                              >
+                                변경
+                              </button>
+                            )}
+                        </div>
                       ) : (
                         <time dateTime={entry.date}>
                           {formatScheduleDate(entry.date)}
@@ -4781,7 +5463,6 @@ function VehicleEditSchedulePanel({
                             selectScheduleStatus(entry, event.target.value);
                           }
                         }}
-                        title={entry.memo || undefined}
                         value={
                           entry.status === "postponed_completed"
                             ? "completed"
@@ -4801,6 +5482,12 @@ function VehicleEditSchedulePanel({
                         </option>
                         <option value="postponed">일정 연기</option>
                       </select>
+                      <WashMemoDisplay
+                        dateLabel={formatScheduleDate(entry.date)}
+                        label="특이 사항"
+                        memo={entry.memo}
+                        onEdit={() => openScheduleMemo(entry, "special-note")}
+                      />
                       {entry.canDelete && (
                         <button
                           aria-label={`${formatScheduleDate(entry.date)} 세차 일정 삭제`}
@@ -4811,6 +5498,12 @@ function VehicleEditSchedulePanel({
                         >
                           {isPending ? "처리 중..." : "일정 삭제"}
                         </button>
+                      )}
+                      </div>
+                      {managementPeriodErrors.get(entry.date) && (
+                        <p className="vehicle-edit-schedule-period-error" role="alert">
+                          {managementPeriodErrors.get(entry.date)}
+                        </p>
                       )}
                     </div>
                   );
@@ -4844,14 +5537,16 @@ function VehicleEditSchedulePanel({
                   <span className="eyebrow-dot" /> 세차 일정
                 </span>
                 <h2 id="vehicle-edit-postponement-memo-title">
-                  일정 연기 메모
+                  {scheduleMemoKind === "postponement"
+                    ? "세차 일정 연기"
+                    : "특이 사항"}
                 </h2>
                 <p>
-                  {vehicle.plate} · {formatScheduleDate(postponementDate)}
+                  {formatVehiclePlate(vehicle.plate)} · {formatScheduleDate(postponementDate)}
                 </p>
               </div>
               <button
-                aria-label="일정 연기 메모 창 닫기"
+                aria-label="특이 사항 창 닫기"
                 className="vehicle-summary-close"
                 disabled={isSavingPostponementMemo}
                 onClick={() => setPostponementDate(null)}
@@ -4867,16 +5562,32 @@ function VehicleEditSchedulePanel({
                 void savePostponementMemo();
               }}
             >
+              {scheduleMemoKind === "postponement" && (
+                <label>
+                  <span>연기할 날짜</span>
+                  <input
+                    aria-label="연기할 날짜"
+                    autoFocus
+                    disabled={isSavingPostponementMemo}
+                    min={postponementDate ?? undefined}
+                    onChange={(event) =>
+                      setPostponementDateDraft(event.target.value)
+                    }
+                    type="date"
+                    value={postponementDateDraft}
+                  />
+                </label>
+              )}
               <label>
-                <span>연기 사유 또는 변경 예정일</span>
+                <span>특이 사항</span>
                 <textarea
-                  autoFocus
+                  autoFocus={scheduleMemoKind === "special-note"}
                   disabled={isSavingPostponementMemo}
-                  maxLength={5000}
+                  maxLength={10001}
                   onChange={(event) =>
                     setPostponementMemoDraft(event.target.value)
                   }
-                  placeholder="일정 연기 메모를 입력하세요."
+                  placeholder="특이 사항을 입력하세요."
                   rows={4}
                   value={postponementMemoDraft}
                 />
@@ -4897,10 +5608,23 @@ function VehicleEditSchedulePanel({
                 </button>
                 <button
                   className="submit-button"
-                  disabled={isSavingPostponementMemo}
+                  disabled={
+                    isSavingPostponementMemo ||
+                    (scheduleMemoKind === "postponement" &&
+                      (!postponementDateDraft ||
+                        postponementDateDraft < (postponementDate ?? "")))
+                  }
                   type="submit"
                 >
-                  {isSavingPostponementMemo ? "저장 중..." : "일정 연기"}
+                  {isSavingPostponementMemo
+                    ? "저장 중..."
+                    : scheduleMemoKind === "special-note"
+                      ? isEditingScheduleMemo
+                        ? "특이 사항 저장"
+                        : "특이 사항 입력"
+                      : isEditingScheduleMemo
+                        ? "특이 사항 저장"
+                        : "일정 연기"}
                 </button>
               </footer>
             </form>
@@ -4931,12 +5655,19 @@ function VehicleRegistrationSummary({
     (item) => item.id === registration.linkedVehicleId,
   );
   const bundleVehicles = [...linkedVehicles, vehicle];
-  const bundleCosts = bundleVehicles.reduce(
+  const bundleCostVehicles = linkedVehicles.length
+    ? bundleVehicles.filter((item) => item.isRandomSchedule !== true)
+    : bundleVehicles;
+  const bundleCosts = bundleCostVehicles.reduce(
     (total, item) => {
+      const multiplier = managementPeriodCostMultiplier(
+        item.managementPeriod,
+        item.isRandomSchedule === true,
+      );
       return {
-        external: total.external + item.externalCost,
-        interior: total.interior + item.interiorCost,
-        discount: total.discount + item.discountCost,
+        external: total.external + item.externalCost * multiplier,
+        interior: total.interior + item.interiorCost * multiplier,
+        discount: total.discount + item.discountCost * multiplier,
         vat: total.vat + vehicleVatCost(item),
       };
     },
@@ -4993,7 +5724,7 @@ function VehicleRegistrationSummary({
                 <dt>차량</dt>
                 <dd>
                   <span className={vehiclePlateClassName(vehicle.plate)}>
-                    {vehicle.plate}
+                    {formatVehiclePlate(vehicle.plate)}
                   </span>{" "}
                   · {vehicle.model}
                   {vehicle.color ? ` · ${vehicle.color}` : ""}
@@ -5018,21 +5749,24 @@ function VehicleRegistrationSummary({
                 <dt>결제자 연락처</dt>
                 <dd>
                   {formatPhoneNumber(vehicle.payerPhone)}
-                  {payerVehicle ? ` · 결제 차량 ${payerVehicle.plate}` : ""}
+                  {payerVehicle
+                    ? ` · 결제 차량 ${formatVehiclePlate(payerVehicle.plate)}`
+                    : ""}
                 </dd>
               </div>
               <div>
                 <dt>세차 주기</dt>
                 <dd>
-                  {managementPeriodLabel(vehicle.managementPeriod)} ·{" "}
-                  {washFrequencyLabel(vehicle.washFrequency)} ·{" "}
-                  {vehicle.weekdays.join(", ")}
+                  {vehicle.isRandomSchedule === true
+                    ? "랜덤 세차 · 일정 건별 등록"
+                    : `${managementPeriodLabel(vehicle.managementPeriod)} · ${washFrequencyLabel(vehicle.washFrequency)} · ${sortWeekdaysSundayFirst(vehicle.weekdays).join(", ")}`}
                 </dd>
               </div>
               <div>
                 <dt>첫 세차 예정일</dt>
                 <dd>
                   {formatDate(
+                    vehicle.isRandomSchedule !== true &&
                     vehicle.washFrequency === "monthly"
                       ? adjustMonthlyWashDate(vehicle.startDate)
                       : vehicle.startDate,
@@ -5077,7 +5811,7 @@ function VehicleRegistrationSummary({
                 <dd>
                   {linkedVehicles.length
                     ? linkedVehicles
-                        .map((item) => `${item.plate} · ${item.apartmentName}`)
+                        .map((item) => `${formatVehiclePlate(item.plate)} · ${item.apartmentName}`)
                         .join(", ")
                     : "연결 없음"}
                 </dd>
@@ -5100,20 +5834,51 @@ function VehicleRegistrationSummary({
           </section>
 
           <section className="vehicle-summary-section">
-            <h3>차량별 세차 비용 (1개월 / 4주 기준)</h3>
+            <h3>차량별 세차 비용 (차량별 기준)</h3>
+            <p className="vehicle-summary-cost-note">
+              정기 차량은 관리 주기, 랜덤 세차 차량은 1회 기준으로 계산했습니다.
+            </p>
+            {linkedVehicles.length > 0 &&
+              bundleVehicles.some((item) => item.isRandomSchedule === true) && (
+                <p className="vehicle-summary-cost-note">
+                  랜덤 차량 비용은 차량별로 표시하며 묶음 합계에는 합산하지 않습니다. 청구는 선택한 대표 결제 차량의 결제 정보로 처리합니다.
+                </p>
+              )}
             <div className="vehicle-summary-cost-list">
               {linkedVehicles.map((item) => (
                 <div className="vehicle-summary-cost-row" key={item.id}>
                   <strong>
                     <span className={vehiclePlateClassName(item.plate)}>
-                      {item.plate}
+                      {formatVehiclePlate(item.plate)}
                     </span>{" "}
-                    · {item.model}
+                    · {item.model} · {vehicleCostBasisLabel(item)}
                   </strong>
                   <span>
-                    외부 {formatWon(item.externalCost)} · 내부{" "}
-                    {formatWon(item.interiorCost)} · 할인{" "}
-                    {formatWon(item.discountCost)} · 부가세{" "}
+                    외부{" "}
+                    {formatWon(
+                      item.externalCost *
+                        managementPeriodCostMultiplier(
+                          item.managementPeriod,
+                          item.isRandomSchedule === true,
+                        ),
+                    )}{" "}
+                    · 내부{" "}
+                    {formatWon(
+                      item.interiorCost *
+                        managementPeriodCostMultiplier(
+                          item.managementPeriod,
+                          item.isRandomSchedule === true,
+                        ),
+                    )}{" "}
+                    · 할인{" "}
+                    {formatWon(
+                      item.discountCost *
+                        managementPeriodCostMultiplier(
+                          item.managementPeriod,
+                          item.isRandomSchedule === true,
+                        ),
+                    )}{" "}
+                    · 부가세{" "}
                     {item.vatApplicable ? formatWon(vehicleVatCost(item)) : "미적용"}
                   </span>
                   <b>{formatWon(vehicleTotalCost(item))}</b>
@@ -5122,14 +5887,36 @@ function VehicleRegistrationSummary({
               <div className="vehicle-summary-cost-row vehicle-summary-cost-new">
                 <strong>
                   <span className={vehiclePlateClassName(vehicle.plate)}>
-                    {vehicle.plate}
+                    {formatVehiclePlate(vehicle.plate)}
                   </span>{" "}
-                  · {vehicle.model} (신규)
+                  · {vehicle.model} · {vehicleCostBasisLabel(vehicle)} (신규)
                 </strong>
                 <span>
-                  외부 {formatWon(vehicle.externalCost)} · 내부{" "}
-                  {formatWon(vehicle.interiorCost)} · 할인{" "}
-                  {formatWon(vehicle.discountCost)} · 부가세{" "}
+                  외부{" "}
+                  {formatWon(
+                    vehicle.externalCost *
+                      managementPeriodCostMultiplier(
+                        vehicle.managementPeriod,
+                        vehicle.isRandomSchedule === true,
+                      ),
+                  )}{" "}
+                  · 내부{" "}
+                  {formatWon(
+                    vehicle.interiorCost *
+                      managementPeriodCostMultiplier(
+                        vehicle.managementPeriod,
+                        vehicle.isRandomSchedule === true,
+                      ),
+                  )}{" "}
+                  · 할인{" "}
+                  {formatWon(
+                    vehicle.discountCost *
+                      managementPeriodCostMultiplier(
+                        vehicle.managementPeriod,
+                        vehicle.isRandomSchedule === true,
+                      ),
+                  )}{" "}
+                  · 부가세{" "}
                   {vehicle.vatApplicable
                     ? formatWon(vehicleVatCost(vehicle))
                     : "미적용"}
@@ -5155,7 +5942,11 @@ function VehicleRegistrationSummary({
                 <strong>{formatWon(bundleCosts.vat)}</strong>
               </div>
               <div className="vehicle-summary-grand-total">
-                <span>묶음 전체 결제 금액 ({bundleVehicles.length}대)</span>
+                <span>
+                  {linkedVehicles.length > 0
+                    ? `정기 차량 묶음 합계 (${bundleCostVehicles.length}대)`
+                    : `차량 결제 금액 (${bundleCostVehicles.length}대)`}
+                </span>
                 <strong>{formatWon(bundleTotal)}</strong>
               </div>
             </div>
@@ -5192,6 +5983,24 @@ function VehicleRegistrationSummary({
   );
 }
 
+type ScheduleMemoTarget =
+  | {
+      vehicleId: string;
+      date: string;
+      scheduledDate: string;
+      source: "daily" | "detail";
+      kind: "postponement";
+      status: VehiclePostponementStatus;
+      isEditing: boolean;
+    }
+  | {
+      vehicleId: string;
+      date: string;
+      source: "daily" | "detail";
+      kind: "special-note";
+      isEditing: boolean;
+    };
+
 function ScheduleManagement({
   employees,
   logs,
@@ -5209,6 +6018,8 @@ function ScheduleManagement({
   onVehicleScheduleAdd,
   onVehicleSchedulePeriodExtend,
   onVehicleWashStatusChange,
+  onVehicleWashPostpone,
+  onVehicleWashSpecialNoteChange,
   onVehicleEdit,
 }: {
   employees: Employee[];
@@ -5244,6 +6055,18 @@ function ScheduleManagement({
     status: VehicleWashStatus,
     memo?: string,
   ) => Promise<VehicleWashStatusResult>;
+  onVehicleWashPostpone: (
+    vehicleId: string,
+    scheduledDate: string,
+    rescheduledDate: string,
+    status: VehiclePostponementStatus | null,
+    memo: string,
+  ) => Promise<void>;
+  onVehicleWashSpecialNoteChange: (
+    vehicleId: string,
+    date: string,
+    specialNote: string,
+  ) => Promise<VehicleWashMemo>;
   onVehicleEdit: (vehicle: Vehicle) => void;
 }) {
   const [selectedDate, setSelectedDate] = useState(() =>
@@ -5287,11 +6110,10 @@ function ScheduleManagement({
   >({});
   const [pendingScheduleDetailStatusKey, setPendingScheduleDetailStatusKey] =
     useState<string | null>(null);
-  const [postponementMemoTarget, setPostponementMemoTarget] = useState<{
-    vehicleId: string;
-    date: string;
-    source: "daily" | "detail";
-  } | null>(null);
+  const [postponementMemoTarget, setPostponementMemoTarget] =
+    useState<ScheduleMemoTarget | null>(null);
+  const [postponementRescheduleDateDraft, setPostponementRescheduleDateDraft] =
+    useState("");
   const [postponementMemoDraft, setPostponementMemoDraft] = useState("");
   const [postponementMemoError, setPostponementMemoError] = useState("");
   const [isSavingPostponementMemo, setIsSavingPostponementMemo] =
@@ -5310,15 +6132,35 @@ function ScheduleManagement({
       ? GUWOL_APARTMENT_NAMES
       : SONGDO_APARTMENT_NAMES;
   const scheduleHorizonByVehicleId = useMemo(
-    () =>
-      new Map(
+    () => {
+      const storedHorizons = new Map(
         vehicleScheduleHorizons.map((horizon) => [
           horizon.vehicleId,
-          horizon.throughDate,
+          horizon,
         ]),
-      ),
-    [vehicleScheduleHorizons],
+      );
+      return new Map(
+        vehicles.map((vehicle) => [
+          vehicle.id,
+          effectiveVehicleScheduleHorizon(
+            vehicle,
+            storedHorizons.get(vehicle.id),
+          ),
+        ]),
+      );
+    },
+    [vehicleScheduleHorizons, vehicles],
   );
+  const getScheduleService = (vehicle: Vehicle) =>
+    getVehicleWashServiceOnDate(
+      vehicle,
+      selectedDate,
+      vehicleWashReschedules,
+      scheduleHorizonByVehicleId.get(vehicle.id)?.throughDate,
+      vehicleWashCancellations,
+      vehicleWashAdditions,
+      vehicleWashServiceOverrides,
+    );
 
   const scheduledVehicles = useMemo(
     () =>
@@ -5330,7 +6172,7 @@ function ScheduleManagement({
               vehicle,
               selectedDate,
               vehicleWashReschedules,
-              scheduleHorizonByVehicleId.get(vehicle.id),
+              scheduleHorizonByVehicleId.get(vehicle.id)?.throughDate,
               vehicleWashCancellations,
               vehicleWashAdditions,
             ),
@@ -5454,16 +6296,84 @@ function ScheduleManagement({
             isSongdo: true,
           },
         ];
-  const completedScheduledCount = scheduledVehicles.filter((vehicle) =>
-    completedIds.has(vehicle.id),
-  ).length;
-  const postponedScheduledCount = scheduledVehicles.filter((vehicle) =>
-    postponementsByVehicleId.get(vehicle.id)?.status === "postponed",
-  ).length;
-  const remainingCount =
-    scheduledVehicles.length -
-    completedScheduledCount -
-    postponedScheduledCount;
+  const scheduleWashStats = useMemo(() => {
+    const createCounts = () => ({
+      exterior: 0,
+      interior: 0,
+      sizes: {
+        regular: 0,
+        mid_large: 0,
+        extra_large: 0,
+        extra_extra_large: 0,
+        unselected: 0,
+      },
+    });
+    const stats = {
+      total: createCounts(),
+      completed: createCounts(),
+      remaining: createCounts(),
+    };
+    const addWashCounts = (
+      counts: typeof stats.total,
+      vehicle: Vehicle,
+      service: Service | "simple",
+    ) => {
+      if (service !== "interior") counts.exterior += 1;
+      if (service === "inside-out" || service === "interior") {
+        counts.interior += 1;
+      }
+      counts.sizes[vehicle.vehicleSize ?? "unselected"] += 1;
+    };
+
+    for (const vehicle of scheduledVehicles) {
+      const service = getScheduleService(vehicle);
+      addWashCounts(stats.total, vehicle, service);
+      if (completedIds.has(vehicle.id)) {
+        addWashCounts(stats.completed, vehicle, service);
+      } else if (
+        postponementsByVehicleId.get(vehicle.id)?.status !== "postponed"
+      ) {
+        addWashCounts(stats.remaining, vehicle, service);
+      }
+    }
+
+    for (const vehicle of completedOutsideSchedule) {
+      const service = getScheduleService(vehicle);
+      addWashCounts(stats.total, vehicle, service);
+      addWashCounts(stats.completed, vehicle, service);
+    }
+
+    for (const vehicle of postponedOutsideSchedule) {
+      const service = getScheduleService(vehicle);
+      addWashCounts(stats.total, vehicle, service);
+    }
+
+    return stats;
+  }, [
+    completedOutsideSchedule,
+    completedIds,
+    postponementsByVehicleId,
+    postponedOutsideSchedule,
+    scheduleHorizonByVehicleId,
+    scheduledVehicles,
+    selectedDate,
+    vehicleWashAdditions,
+    vehicleWashCancellations,
+    vehicleWashReschedules,
+    vehicleWashServiceOverrides,
+  ]);
+  const renderVehicleSizeCounts = (counts: typeof scheduleWashStats.total) => (
+    <div className="schedule-stat-sizes">
+      {VEHICLE_SIZES.filter((size) => counts.sizes[size.value] > 0).map((size) => (
+        <span key={size.value}>
+          {size.label} {counts.sizes[size.value]}대
+        </span>
+      ))}
+      {counts.sizes.unselected > 0 && (
+        <span>미선택 {counts.sizes.unselected}대</span>
+      )}
+    </div>
+  );
   const calendarMonthDate = new Date(`${visibleCalendarMonth}-01T00:00:00`);
   const calendarMonthYear = calendarMonthDate.getFullYear();
   const calendarMonthIndex = calendarMonthDate.getMonth();
@@ -5472,7 +6382,7 @@ function ScheduleManagement({
     calendarMonthIndex + 1,
     0,
   ).getDate();
-  const calendarStartOffset = (calendarMonthDate.getDay() + 6) % 7;
+  const calendarStartOffset = calendarMonthDate.getDay();
   const calendarCellCount =
     Math.ceil((calendarStartOffset + calendarMonthDayCount) / 7) * 7;
   const calendarMonthLabel = new Intl.DateTimeFormat("ko-KR", {
@@ -5500,12 +6410,12 @@ function ScheduleManagement({
     (vehicle) => vehicle.id === scheduleDetailVehicleId,
   );
   const scheduleDetailHorizon = scheduleDetailVehicle
-    ? vehicleScheduleHorizons.find(
-        (horizon) => horizon.vehicleId === scheduleDetailVehicle.id,
-      )
+    ? scheduleHorizonByVehicleId.get(scheduleDetailVehicle.id)
     : undefined;
   const scheduleDetailThroughDate =
-    scheduleDetailHorizon?.throughDate ?? "";
+    scheduleDetailHorizon?.throughDate ??
+    scheduleDetailVehicle?.startDate ??
+    "";
   const scheduleDetailStartDate = scheduleDateRange.startDate;
   const scheduleDetailEndDate = scheduleDateRange.endDate;
   const isScheduleDateRangeDraftValid =
@@ -5563,7 +6473,7 @@ function ScheduleManagement({
           postponements.map((record) => [record.date, record]),
         );
         const memosByDate = new Map(
-          memos.map((record) => [record.date, record.memo]),
+          memos.map((record) => [record.date, record]),
         );
         const dates = new Set([
           ...completedDates,
@@ -5633,6 +6543,7 @@ function ScheduleManagement({
                     ),
                   )
                 : vehicleServiceLabel(scheduleDetailVehicle);
+            const memo = memosByDate.get(date);
             return {
               canReschedule: isScheduled && !isCompleted,
               date,
@@ -5640,7 +6551,7 @@ function ScheduleManagement({
               isFocused: date === selectedDate,
               isScheduled,
               isToday: date === todayDate,
-              memo: memosByDate.get(date) ?? "",
+              memo: vehicleWashMemoText(memo),
               postponement,
               scheduledDate: reschedule?.scheduledDate ?? date,
               service,
@@ -5774,8 +6685,7 @@ function ScheduleManagement({
     if (
       !scheduleDetailVehicle ||
       !scheduleDetailHorizon ||
-      !scheduleDetailVehicle.isActive ||
-      todayDate < scheduleDetailHorizon.throughDate
+      !scheduleDetailVehicle.isActive
     ) {
       return;
     }
@@ -5819,11 +6729,21 @@ function ScheduleManagement({
     setPendingRescheduleKey(draftKey);
     setScheduleDetailNotice("");
     try {
-      await onVehicleWashReschedule(
-        scheduleDetailVehicle.id,
-        entry.scheduledDate,
-        rescheduledDate,
-      );
+      if (rescheduledDate > entry.date) {
+        await onVehicleWashPostpone(
+          scheduleDetailVehicle.id,
+          entry.scheduledDate,
+          rescheduledDate,
+          null,
+          entry.memo,
+        );
+      } else {
+        await onVehicleWashReschedule(
+          scheduleDetailVehicle.id,
+          entry.scheduledDate,
+          rescheduledDate,
+        );
+      }
       if (entry.isFocused) {
         setSelectedDate(rescheduledDate);
         setVisibleCalendarMonth(rescheduledDate.slice(0, 7));
@@ -5844,7 +6764,9 @@ function ScheduleManagement({
       setScheduleDetailNotice(
         rescheduledDate === entry.scheduledDate
           ? "세차 일정을 원래 날짜로 되돌렸습니다."
-          : "세차 일정을 변경했습니다.",
+          : rescheduledDate > entry.date
+            ? "세차 일정을 연기했습니다."
+            : "세차 일정을 변경했습니다.",
       );
       setScheduleDetailNoticeType("success");
     } catch (error) {
@@ -5936,6 +6858,7 @@ function ScheduleManagement({
     if (status === "postponed") {
       openPostponementMemo(
         scheduleDetailVehicle.id,
+        entry.scheduledDate,
         entry.date,
         "detail",
         currentScheduleDetailStatus(entry),
@@ -5963,11 +6886,6 @@ function ScheduleManagement({
     const draftKey = `${scheduleDetailVehicle.id}:${entry.scheduledDate}`;
     const isSaving = pendingRescheduleKey === draftKey;
     const isDeleting = pendingScheduleDeleteKey === draftKey;
-    const postponementMemo =
-      (currentStatus === "postponed" ||
-        currentStatus === "postponed_completed")
-        ? entry.memo
-        : "";
     return (
       <div
         className={`schedule-detail-entry${entry.isToday ? " schedule-detail-entry-today" : ""}`}
@@ -5981,9 +6899,11 @@ function ScheduleManagement({
                 aria-label={`${formatScheduleDate(entry.date)} 세차 날짜 변경`}
                 className={`schedule-detail-entry-date${entry.isFocused ? " schedule-detail-entry-date-selected" : ""}`}
                 disabled={pendingRescheduleKey !== null}
-                onChange={(event) =>
-                  void saveScheduleReschedule(entry, event.target.value)
-                }
+                onChange={(event) => {
+                  const selectedDate = event.currentTarget.value;
+                  if (!selectedDate || selectedDate === entry.date) return;
+                  void saveScheduleReschedule(entry, selectedDate);
+                }}
                 type="date"
                 value={entry.date}
               />
@@ -6017,7 +6937,6 @@ function ScheduleManagement({
               aria-label={`${formatScheduleDate(entry.date)} 세차 상태`}
               className={`schedule-detail-entry-status-select schedule-detail-status-select-${currentStatus}`}
               disabled={pendingScheduleDetailStatusKey !== null}
-              title={postponementMemo || undefined}
               onChange={(event) => {
                 if (isVehicleWashStatus(event.target.value)) {
                   selectScheduleDetailStatus(entry, event.target.value);
@@ -6055,6 +6974,19 @@ function ScheduleManagement({
             </button>
           )}
         </div>
+        <WashMemoDisplay
+          dateLabel={formatScheduleDate(entry.date)}
+          label="특이 사항"
+          memo={entry.memo}
+          onEdit={() =>
+            openSpecialNote(
+              scheduleDetailVehicle.id,
+              entry.date,
+              "detail",
+              entry.memo,
+            )
+          }
+        />
       </div>
     );
   }
@@ -6101,60 +7033,121 @@ function ScheduleManagement({
 
   function openPostponementMemo(
     vehicleId: string,
+    scheduledDate: string,
     date: string,
     source: "daily" | "detail",
     currentStatus: VehicleWashStatus,
     existingMemo: string,
   ) {
-    setPostponementMemoTarget({ vehicleId, date, source });
-    setPostponementMemoDraft(
+    const isEditing =
       currentStatus === "postponed" ||
-          currentStatus === "postponed_completed"
-        ? existingMemo
-        : "",
-    );
+      currentStatus === "postponed_completed";
+    const status: VehiclePostponementStatus =
+      currentStatus === "postponed_completed"
+        ? "postponed_completed"
+        : "postponed";
+    setPostponementMemoTarget({
+      vehicleId,
+      date,
+      scheduledDate,
+      source,
+      kind: "postponement",
+      status,
+      isEditing,
+    });
+    setPostponementRescheduleDateDraft(date);
+    setPostponementMemoDraft(existingMemo);
+    setPostponementMemoError("");
+  }
+
+  function openSpecialNote(
+    vehicleId: string,
+    date: string,
+    source: "daily" | "detail",
+    existingNote: string,
+  ) {
+    setPostponementMemoTarget({
+      vehicleId,
+      date,
+      source,
+      kind: "special-note",
+      isEditing: Boolean(existingNote.trim()),
+    });
+    setPostponementMemoDraft(existingNote);
     setPostponementMemoError("");
   }
 
   async function savePostponementMemo() {
     if (!postponementMemoTarget) return;
-    const { date, source, vehicleId } = postponementMemoTarget;
+    const { date, source, isEditing, vehicleId } = postponementMemoTarget;
     const statusKey =
       source === "detail" ? `${vehicleId}:${date}` : `${date}:${vehicleId}`;
     setIsSavingPostponementMemo(true);
     setPostponementMemoError("");
     try {
-      await onVehicleWashStatusChange(
-        vehicleId,
-        date,
-        "postponed",
-        postponementMemoDraft,
-      );
-      if (source === "detail") {
-        setScheduleDetailStatusDrafts((current) => {
-          const next = { ...current };
-          delete next[statusKey];
-          return next;
-        });
-        setScheduleDetailNotice(
-          `${vehicleWashStatusLabel("postponed")} 상태로 변경했습니다.`,
+      let successMessage: string;
+      if (postponementMemoTarget.kind === "special-note") {
+        await onVehicleWashSpecialNoteChange(
+          vehicleId,
+          date,
+          postponementMemoDraft,
         );
+        successMessage = isEditing
+          ? "특이 사항을 수정했습니다."
+          : "특이 사항을 저장했습니다.";
+      } else {
+        await onVehicleWashPostpone(
+          vehicleId,
+          postponementMemoTarget.scheduledDate,
+          postponementRescheduleDateDraft,
+          postponementMemoTarget.status,
+          postponementMemoDraft,
+        );
+        successMessage = isEditing
+          ? `${formatScheduleDate(postponementRescheduleDateDraft)}로 연기 일정을 수정했습니다.`
+          : `${formatScheduleDate(postponementRescheduleDateDraft)}로 세차 일정을 연기했습니다.`;
+        if (postponementRescheduleDateDraft !== date) {
+          const updatedRange = {
+            startDate:
+              scheduleDateRange.startDate > postponementRescheduleDateDraft
+                ? postponementRescheduleDateDraft
+                : scheduleDateRange.startDate,
+            endDate:
+              scheduleDateRange.endDate < postponementRescheduleDateDraft
+                ? postponementRescheduleDateDraft
+                : scheduleDateRange.endDate,
+          };
+          setSelectedDate(postponementRescheduleDateDraft);
+          setVisibleCalendarMonth(postponementRescheduleDateDraft.slice(0, 7));
+          setScheduleDateRange(updatedRange);
+          setScheduleDateRangeDraft(updatedRange);
+        }
+      }
+      if (source === "detail") {
+        if (postponementMemoTarget.kind === "postponement") {
+          setScheduleDetailStatusDrafts((current) => {
+            const next = { ...current };
+            delete next[statusKey];
+            return next;
+          });
+        }
+        setScheduleDetailNotice(successMessage);
         setScheduleDetailNoticeType("success");
       } else {
-        setStatusDrafts((current) => {
-          const next = { ...current };
-          delete next[statusKey];
-          return next;
-        });
-        setNotice(
-          `${vehicleWashStatusLabel("postponed")} 상태로 변경했습니다.`,
-        );
+        if (postponementMemoTarget.kind === "postponement") {
+          setStatusDrafts((current) => {
+            const next = { ...current };
+            delete next[statusKey];
+            return next;
+          });
+        }
+        setNotice(successMessage);
         setNoticeType("success");
       }
       setPostponementMemoTarget(null);
     } catch (error) {
       setPostponementMemoError(
-        errorMessage(error, "일정 연기 메모를 저장하지 못했습니다."),
+        errorMessage(error, "특이 사항을 저장하지 못했습니다."),
       );
     } finally {
       setIsSavingPostponementMemo(false);
@@ -6167,12 +7160,19 @@ function ScheduleManagement({
     currentStatus: VehicleWashStatus,
   ) {
     if (status === "postponed") {
+      const scheduledDate =
+        vehicleWashReschedules.find(
+          (reschedule) =>
+            reschedule.vehicleId === vehicleId &&
+            reschedule.rescheduledDate === selectedDate,
+        )?.scheduledDate ?? selectedDate;
       openPostponementMemo(
         vehicleId,
+        scheduledDate,
         selectedDate,
         "daily",
         currentStatus,
-        washMemosByVehicleId.get(vehicleId)?.memo ?? "",
+        vehicleWashMemoText(washMemosByVehicleId.get(vehicleId)),
       );
       return;
     }
@@ -6194,22 +7194,15 @@ function ScheduleManagement({
   function renderScheduleVehicle(vehicle: Vehicle) {
     const isCompleted = completedIds.has(vehicle.id);
     const isScheduled = scheduledIds.has(vehicle.id);
-    const scheduleService = isScheduled
-      ? getVehicleWashServiceOnDate(
-          vehicle,
-          selectedDate,
-          vehicleWashReschedules,
-          scheduleHorizonByVehicleId.get(vehicle.id),
-          vehicleWashCancellations,
-          vehicleWashAdditions,
-          vehicleWashServiceOverrides,
-        )
-      : null;
+    const scheduleService = getScheduleService(vehicle);
     const isPending = pendingVehicleId === vehicle.id;
     const postponement = postponementsByVehicleId.get(vehicle.id);
     const statusKey = `${selectedDate}:${vehicle.id}`;
     const statusDraft = statusDrafts[statusKey];
-    const savedMemo = washMemosByVehicleId.get(vehicle.id)?.memo ?? "";
+    const savedMemos = washMemosByVehicleId.get(vehicle.id);
+    const savedMemo = vehicleWashMemoText(savedMemos);
+    const formattedPlate = formatVehiclePlate(vehicle.plate);
+    const plateSuffix = formattedPlate.match(/^(.*?)(\d{4})$/);
     const currentStatus: VehicleWashStatus =
       statusDraft?.status ??
       (postponement?.status === "postponed_completed"
@@ -6220,7 +7213,7 @@ function ScheduleManagement({
     return (
       <article className="vehicle-row schedule-vehicle-row" key={vehicle.id}>
         <button
-          aria-label={`${vehicle.plate} 차량 정보 수정`}
+          aria-label={`${formattedPlate} 차량 정보 수정`}
           className="schedule-vehicle-open"
           onClick={() => onVehicleEdit(vehicle)}
           type="button"
@@ -6231,7 +7224,18 @@ function ScheduleManagement({
           <span className="vehicle-main">
             <span className="schedule-vehicle-primary-line">
               <strong>
-                {vehicle.plate} · {vehicle.model}
+                {plateSuffix ? (
+                  <>
+                    {plateSuffix[1]}
+                    <span className="schedule-vehicle-plate-suffix">
+                      {plateSuffix[2]}
+                    </span>
+                  </>
+                ) : (
+                  formattedPlate
+                )}
+                {" · "}
+                {vehicle.model}
                 {vehicle.color ? ` · ${vehicle.color}` : ""}
               </strong>
               {scheduleService && (
@@ -6253,16 +7257,9 @@ function ScheduleManagement({
           </span>
         </button>
         <select
-          aria-label={`${vehicle.plate} 세차 상태`}
+          aria-label={`${formattedPlate} 세차 상태`}
           className={`schedule-vehicle-status-select schedule-vehicle-status-${currentStatus}`}
           disabled={isPending || !selectedDate}
-          title={
-            (currentStatus === "postponed" ||
-              currentStatus === "postponed_completed") &&
-            savedMemo
-              ? savedMemo
-              : undefined
-          }
           onChange={(event) => {
             if (isVehicleWashStatus(event.target.value)) {
               selectVehicleWashStatus(
@@ -6291,6 +7288,19 @@ function ScheduleManagement({
           </option>
           <option value="postponed">일정 연기</option>
         </select>
+        <WashMemoDisplay
+          dateLabel={formatScheduleDate(selectedDate)}
+          label="특이 사항"
+          memo={savedMemo}
+          onEdit={() =>
+            openSpecialNote(
+              vehicle.id,
+              selectedDate,
+              "daily",
+              savedMemo,
+            )
+          }
+        />
       </article>
     );
   }
@@ -6389,7 +7399,7 @@ function ScheduleManagement({
             </div>
           </div>
           <div className="schedule-calendar-weekdays" aria-hidden="true">
-            {WEEKDAYS.map((weekday) => (
+            {CALENDAR_WEEKDAYS.map((weekday) => (
               <span key={weekday.short}>{weekday.short}</span>
             ))}
           </div>
@@ -6478,17 +7488,29 @@ function ScheduleManagement({
       <div className="schedule-stats">
         <article className="schedule-stat-card">
           <span className="schedule-stat-label">예정 차량</span>
-          <strong>{scheduledVehicles.length}<small>대</small></strong>
+          <div className="schedule-stat-breakdown">
+            <span><span>외부</span><strong>{scheduleWashStats.total.exterior}<small>대</small></strong></span>
+            <span><span>내부</span><strong>{scheduleWashStats.total.interior}<small>대</small></strong></span>
+          </div>
+          {renderVehicleSizeCounts(scheduleWashStats.total)}
           <span className="schedule-stat-note">{formatDate(selectedDate)}</span>
         </article>
         <article className="schedule-stat-card schedule-stat-highlight">
           <span className="schedule-stat-label">완료</span>
-          <strong>{completedScheduledCount}<small>대</small></strong>
-          <span className="schedule-stat-note">예정 차량 기준</span>
+          <div className="schedule-stat-breakdown">
+            <span><span>외부</span><strong>{scheduleWashStats.completed.exterior}<small>대</small></strong></span>
+            <span><span>내부</span><strong>{scheduleWashStats.completed.interior}<small>대</small></strong></span>
+          </div>
+          {renderVehicleSizeCounts(scheduleWashStats.completed)}
+          <span className="schedule-stat-note">일정 외 완료 포함</span>
         </article>
         <article className="schedule-stat-card">
           <span className="schedule-stat-label">남은 차량</span>
-          <strong>{remainingCount}<small>대</small></strong>
+          <div className="schedule-stat-breakdown">
+            <span><span>외부</span><strong>{scheduleWashStats.remaining.exterior}<small>대</small></strong></span>
+            <span><span>내부</span><strong>{scheduleWashStats.remaining.interior}<small>대</small></strong></span>
+          </div>
+          {renderVehicleSizeCounts(scheduleWashStats.remaining)}
           <span className="schedule-stat-note">완료 처리 대기</span>
         </article>
       </div>
@@ -6499,7 +7521,6 @@ function ScheduleManagement({
             <h2>{selectedDate ? formatDate(selectedDate) : "날짜 선택"} 세차 차량</h2>
             <p>차량별 세차 상태를 선택하세요.</p>
           </div>
-          <span className="recent-count">{vehiclesToDisplay.length}대</span>
         </div>
         {vehiclesToDisplay.length ? (
           <div
@@ -6509,6 +7530,17 @@ function ScheduleManagement({
               const groupVehicles = vehiclesToDisplay.filter((vehicle) =>
                 group.apartmentNames.includes(vehicle.apartmentName),
               );
+              const groupServiceCounts = groupVehicles.reduce(
+                (counts, vehicle) => {
+                  const service = getScheduleService(vehicle);
+                  if (service !== "interior") counts.exterior += 1;
+                  if (service === "inside-out" || service === "interior") {
+                    counts.interior += 1;
+                  }
+                  return counts;
+                },
+                { exterior: 0, interior: 0 },
+              );
               return (
                 <section
                   className="schedule-apartment-result-group"
@@ -6516,7 +7548,10 @@ function ScheduleManagement({
                 >
                   <div className="schedule-apartment-result-heading">
                     <h3>{group.label}</h3>
-                    <span>{groupVehicles.length}대</span>
+                    <span>
+                      외부 {groupServiceCounts.exterior}대 · 내부{" "}
+                      {groupServiceCounts.interior}대
+                    </span>
                   </div>
                   {group.isSongdo ? (
                     group.apartmentNames.map((apartmentName) => {
@@ -6628,7 +7663,7 @@ function ScheduleManagement({
                   <span className="eyebrow-dot" /> 차량 일정
                 </span>
                 <h2 id="schedule-detail-title">
-                  {scheduleDetailVehicle.plate} 세차 일정
+                  {formatVehiclePlate(scheduleDetailVehicle.plate)} 세차 일정
                 </h2>
                 <p>
                   {scheduleDetailVehicle.model}
@@ -6653,16 +7688,25 @@ function ScheduleManagement({
               className={`vehicle-summary-content schedule-detail-content${scheduleDetailNotice ? " schedule-detail-content-notice" : ""}`}
             >
               <section className="schedule-detail-overview">
-                <h3>정기 세차 정보</h3>
+                <h3>
+                  {scheduleDetailVehicle.isRandomSchedule === true
+                    ? "랜덤 세차 정보"
+                    : "정기 세차 정보"}
+                </h3>
                 <dl>
                   <div>
                     <dt>세차 주기</dt>
                     <dd>
-                      {washFrequencyLabel(scheduleDetailVehicle.washFrequency)}
-                      {scheduleDetailVehicle.washFrequency === "monthly"
+                      {washFrequencyLabel(
+                        scheduleDetailVehicle.washFrequency,
+                        scheduleDetailVehicle.isRandomSchedule === true,
+                      )}
+                      {scheduleDetailVehicle.isRandomSchedule === true
+                        ? ""
+                        : scheduleDetailVehicle.washFrequency === "monthly"
                         ? " · 매월"
                         : scheduleDetailVehicle.weekdays.length
-                          ? ` · ${scheduleDetailVehicle.weekdays.join(", ")}요일`
+                          ? ` · ${sortWeekdaysSundayFirst(scheduleDetailVehicle.weekdays).join(", ")}요일`
                           : ""}
                     </dd>
                   </div>
@@ -6675,6 +7719,7 @@ function ScheduleManagement({
                     <dd>
                       {managementPeriodLabel(
                         scheduleDetailVehicle.managementPeriod,
+                        scheduleDetailVehicle.isRandomSchedule === true,
                       )}
                     </dd>
                   </div>
@@ -6786,6 +7831,22 @@ function ScheduleManagement({
                       </strong>
                       까지 등록되어 있습니다.
                     </span>
+                    {scheduleDetailVehicle.isRandomSchedule !== true && (
+                      <button
+                        disabled={
+                          !scheduleDetailVehicle.isActive ||
+                          pendingSchedulePeriodVehicleId !== null ||
+                          pendingScheduleAddVehicleId !== null
+                        }
+                        onClick={() => void extendSchedulePeriod()}
+                        type="button"
+                      >
+                        {pendingSchedulePeriodVehicleId ===
+                        scheduleDetailVehicle.id
+                          ? "추가 중..."
+                          : "다음 관리 주기 일정 추가"}
+                      </button>
+                    )}
                     <button
                       disabled={
                         !scheduleDetailVehicle.isActive ||
@@ -6800,27 +7861,8 @@ function ScheduleManagement({
                         ? "추가 중..."
                         : "세차 일정 한 건 추가"}
                     </button>
-                    <button
-                      disabled={
-                        !scheduleDetailVehicle.isActive ||
-                        todayDate < scheduleDetailHorizon.throughDate ||
-                        pendingScheduleAddVehicleId !== null ||
-                        pendingSchedulePeriodVehicleId !== null
-                      }
-                      onClick={() => void extendSchedulePeriod()}
-                      type="button"
-                    >
-                      {pendingSchedulePeriodVehicleId ===
-                      scheduleDetailVehicle.id
-                        ? "추가 중..."
-                        : "다음 관리 주기 일정 추가"}
-                    </button>
                     {!scheduleDetailVehicle.isActive ? (
                       <small>세차 중단 차량은 일정을 추가할 수 없습니다.</small>
-                    ) : todayDate < scheduleDetailHorizon.throughDate ? (
-                      <small>
-                        다음 관리 주기 일정은 현재 범위 종료일 이후에 추가할 수 있습니다.
-                      </small>
                     ) : null}
                   </div>
                 )}
@@ -6865,7 +7907,7 @@ function ScheduleManagement({
                       </span>
                       <h2 id="schedule-add-title">추가할 날짜를 선택해 주세요</h2>
                       <p>
-                        {scheduleDetailVehicle.plate} 세차 일정을 지정한 날짜에
+                        {formatVehiclePlate(scheduleDetailVehicle.plate)} 세차 일정을 지정한 날짜에
                         추가합니다.
                       </p>
                     </div>
@@ -6947,17 +7989,23 @@ function ScheduleManagement({
                 <span className="eyebrow">
                   <span className="eyebrow-dot" /> 세차 일정
                 </span>
-                <h2 id="postponement-memo-title">일정 연기 메모</h2>
+                <h2 id="postponement-memo-title">
+                  {postponementMemoTarget.kind === "postponement"
+                    ? "세차 일정 연기"
+                    : "특이 사항"}
+                </h2>
                 <p>
-                  {vehicles.find(
-                    (vehicle) =>
-                      vehicle.id === postponementMemoTarget.vehicleId,
-                  )?.plate ?? "차량"}{" "}
+                  {formatVehiclePlate(
+                    vehicles.find(
+                      (vehicle) =>
+                        vehicle.id === postponementMemoTarget.vehicleId,
+                    )?.plate ?? "차량",
+                  )}{" "}
                   · {formatScheduleDate(postponementMemoTarget.date)}
                 </p>
               </div>
               <button
-                aria-label="일정 연기 메모 창 닫기"
+                aria-label="특이 사항 창 닫기"
                 className="vehicle-summary-close"
                 disabled={isSavingPostponementMemo}
                 onClick={closePostponementMemo}
@@ -6973,16 +8021,32 @@ function ScheduleManagement({
                 void savePostponementMemo();
               }}
             >
+              {postponementMemoTarget.kind === "postponement" && (
+                <label>
+                  <span>연기할 날짜</span>
+                  <input
+                    aria-label="연기할 날짜"
+                    autoFocus
+                    disabled={isSavingPostponementMemo}
+                    min={postponementMemoTarget.date}
+                    onChange={(event) =>
+                      setPostponementRescheduleDateDraft(event.target.value)
+                    }
+                    type="date"
+                    value={postponementRescheduleDateDraft}
+                  />
+                </label>
+              )}
               <label>
-                <span>연기 사유 또는 변경 예정일</span>
+                <span>특이 사항</span>
                 <textarea
-                  autoFocus
+                  autoFocus={postponementMemoTarget.kind === "special-note"}
                   disabled={isSavingPostponementMemo}
-                  maxLength={5000}
+                  maxLength={10001}
                   onChange={(event) =>
                     setPostponementMemoDraft(event.target.value)
                   }
-                  placeholder="일정 연기 메모를 입력하세요."
+                  placeholder="특이 사항을 입력하세요."
                   rows={4}
                   value={postponementMemoDraft}
                 />
@@ -7003,10 +8067,22 @@ function ScheduleManagement({
                 </button>
                 <button
                   className="submit-button"
-                  disabled={isSavingPostponementMemo}
+                  disabled={
+                    isSavingPostponementMemo ||
+                    (postponementMemoTarget.kind === "postponement" &&
+                      (!postponementRescheduleDateDraft ||
+                        postponementRescheduleDateDraft <
+                          postponementMemoTarget.date))
+                  }
                   type="submit"
                 >
-                  {isSavingPostponementMemo ? "저장 중..." : "일정 연기"}
+                  {isSavingPostponementMemo
+                    ? "저장 중..."
+                    : postponementMemoTarget.kind === "special-note"
+                      ? "특이 사항 저장"
+                      : postponementMemoTarget.isEditing
+                        ? "특이 사항 저장"
+                        : "일정 연기"}
                 </button>
               </footer>
             </form>

@@ -771,6 +771,9 @@ button {
 }
 
 .vehicle-edit-schedule-plate {
+  display: grid;
+  justify-items: end;
+  gap: 2px;
   padding: 6px 9px;
   border-radius: 7px;
   background: #eff8f3;
@@ -778,6 +781,14 @@ button {
   font-size: 10px;
   font-weight: 700;
   white-space: nowrap;
+}
+
+.vehicle-edit-schedule-plate span {
+  font-size: 8px;
+}
+
+.vehicle-edit-schedule-plate strong {
+  font: inherit;
 }
 
 .vehicle-edit-schedule-actions {
@@ -1064,16 +1075,38 @@ button {
   gap: 2px;
 }
 
+.vehicle-edit-schedule-entry-group {
+  display: grid;
+  gap: 2px;
+}
+
 .vehicle-edit-schedule-entry {
   display: grid;
   grid-template-columns:
-    minmax(110px, 1fr) minmax(96px, auto) minmax(90px, auto) auto;
+    minmax(150px, 1fr) minmax(96px, auto) minmax(90px, auto) auto;
   align-items: center;
   gap: 4px;
   min-height: 29px;
   padding: 2px 4px;
   border-radius: 6px;
   background: white;
+}
+
+.vehicle-edit-schedule-entry-period-start {
+  margin-top: 6px;
+  border-top: 1px solid #e5ecee;
+  padding-top: 5px;
+}
+
+.vehicle-edit-schedule-period-error {
+  margin: 0 4px 4px;
+  padding: 5px 8px;
+  border-left: 2px solid #d9837f;
+  border-radius: 0 5px 5px 0;
+  background: #fff5f4;
+  color: #a33c38;
+  font-size: 10px;
+  line-height: 1.5;
 }
 
 .vehicle-edit-schedule-entry-selected {
@@ -1085,7 +1118,15 @@ button {
   font-size: 10px;
 }
 
+.vehicle-edit-schedule-date-control {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 3px;
+}
+
 .vehicle-edit-schedule-date {
+  flex: 1;
   min-width: 0;
 }
 
@@ -1099,6 +1140,32 @@ button {
   color: #435761;
   font: inherit;
   font-size: 9px;
+}
+
+.vehicle-edit-schedule-date-apply {
+  min-height: 25px;
+  padding: 0 6px;
+  border: 1px solid #bfe2d7;
+  border-radius: 5px;
+  background: #eff8f3;
+  color: #347f6b;
+  font: inherit;
+  font-size: 8px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.vehicle-edit-schedule-date-apply:disabled {
+  border-color: #e9edef;
+  background: #f6f7f7;
+  color: #a0acb1;
+  cursor: not-allowed;
+}
+
+.vehicle-edit-schedule-delete {
+  grid-column: 4;
+  grid-row: 1;
 }
 
 .vehicle-edit-schedule-service-select,
@@ -1174,8 +1241,15 @@ button {
     grid-template-columns: minmax(90px, 1fr) minmax(90px, 1fr) 70px;
     gap: 3px;
   }
-  .vehicle-edit-schedule-date {
+  .vehicle-edit-schedule-date-control {
     grid-column: 1 / -1;
+  }
+  .vehicle-edit-schedule-service-select,
+  .vehicle-edit-schedule-service-label {
+    grid-column: 1;
+  }
+  .vehicle-edit-schedule-entry .schedule-detail-entry-status-select {
+    grid-column: 2;
   }
   .vehicle-edit-schedule-date input {
     font-size: 8px;
@@ -1187,6 +1261,8 @@ button {
   .vehicle-edit-schedule-delete {
     font-size: 8px;
     padding: 0 3px;
+    grid-column: 3;
+    grid-row: 2;
   }
 }
 
@@ -2426,6 +2502,12 @@ button {
   font-size: 12px;
 }
 
+.vehicle-summary-cost-note {
+  margin: -5px 0 10px;
+  color: #8b999f;
+  font-size: 9px;
+}
+
 .vehicle-summary-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2836,17 +2918,52 @@ button {
   font-size: 10px;
 }
 
-.schedule-stat-card > strong {
-  color: #293f4c;
-  font-size: 22px;
-  font-weight: 700;
-  letter-spacing: -.5px;
+.schedule-stat-breakdown {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-start;
+  gap: 8px;
+  color: #71818a;
+  font-size: 12px;
 }
 
-.schedule-stat-card > strong small {
-  margin-left: 3px;
-  color: #64757f;
-  font-size: 13px;
+.schedule-stat-breakdown span {
+  white-space: nowrap;
+}
+
+.schedule-stat-breakdown > span {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.schedule-stat-breakdown strong {
+  color: #3c515d;
+  font-size: 17px;
+}
+
+.schedule-stat-breakdown small {
+  margin-left: 2px;
+  color: #85939b;
+  font-size: 11px;
+}
+
+.schedule-stat-sizes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 7px;
+  color: #85939b;
+  font-size: 9px;
+  line-height: 1.35;
+}
+
+.schedule-stat-sizes span {
+  white-space: nowrap;
+}
+
+.schedule-stat-highlight .schedule-stat-breakdown strong {
+  color: #27856d;
 }
 
 .schedule-stat-note {
@@ -2857,10 +2974,6 @@ button {
 .schedule-stat-highlight {
   border-color: #d8eee6;
   background: #f4faf7;
-}
-
-.schedule-stat-highlight > strong {
-  color: #27856d;
 }
 
 .schedule-vehicle-row {
@@ -2909,6 +3022,12 @@ button {
 .schedule-vehicle-primary-line > strong {
   color: #40545f;
   font-size: 11px;
+}
+
+.vehicle-main span.schedule-vehicle-plate-suffix {
+  color: #c2413b;
+  font-size: 14px;
+  font-weight: 800;
 }
 
 .schedule-vehicle-service-type {
@@ -3007,6 +3126,51 @@ button {
 
 .postponement-memo-backdrop {
   z-index: 1002;
+}
+
+.wash-memo-display {
+  display: grid;
+  min-width: 0;
+  grid-column: 1 / -1;
+  grid-template-columns: 58px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #fff7e8;
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.wash-memo-label {
+  color: #795a28;
+  font-size: inherit;
+  font-weight: 700;
+}
+
+.wash-memo-text {
+  min-width: 0;
+  color: #795a28;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.wash-memo-edit {
+  padding: 2px 4px;
+  border: 1px solid #e8d5ad;
+  border-radius: 4px;
+  background: #fffdf8;
+  color: #795a28;
+  font: inherit;
+  font-size: 9px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.wash-memo-edit:focus-visible {
+  outline: 2px solid #b78b43;
+  outline-offset: 2px;
 }
 
 .schedule-add-dialog {
@@ -3393,6 +3557,7 @@ button {
 }
 
 .schedule-detail-entry-date-edit {
+  grid-template-columns: minmax(132px, auto) minmax(90px, 1fr);
   cursor: default;
 }
 
@@ -4377,6 +4542,10 @@ button {
     grid-template-columns: minmax(0, 1fr) auto;
   }
 
+  .schedule-detail-entry-date-edit {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
   .schedule-detail-entry-service {
     grid-column: 1;
     grid-row: 2;
@@ -4445,8 +4614,12 @@ button {
     padding: 11px 10px;
   }
 
-  .schedule-stat-card > strong {
-    font-size: 18px;
+  .schedule-stat-breakdown {
+    font-size: 11px;
+  }
+
+  .schedule-stat-breakdown strong {
+    font-size: 15px;
   }
 
   .page-heading h1 {
