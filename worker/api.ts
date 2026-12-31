@@ -1423,7 +1423,14 @@ async function handleApiRequest(
         )
         .bind(body.vehicleId, body.date)
         .first<{ scheduled_date: string }>();
-      if (canceledSchedule) {
+      // A canceled root date may still host a different active rescheduled occurrence.
+      const activeRescheduledOccurrence = await database
+        .prepare(
+          "SELECT reschedule.scheduled_date FROM vehicle_wash_reschedules AS reschedule WHERE reschedule.vehicle_id = ? AND reschedule.rescheduled_date = ? AND NOT EXISTS (SELECT 1 FROM vehicle_wash_cancellations AS cancellation WHERE cancellation.vehicle_id = reschedule.vehicle_id AND cancellation.scheduled_date = reschedule.scheduled_date) LIMIT 1",
+        )
+        .bind(body.vehicleId, body.date)
+        .first<{ scheduled_date: string }>();
+      if (canceledSchedule && !activeRescheduledOccurrence) {
         throw new ApiError(409, "삭제된 세차 일정의 상태는 변경할 수 없습니다.");
       }
 
@@ -1988,10 +1995,13 @@ async function handleApiRequest(
         typeof body.vehicleId !== "string" ||
         body.vehicleId.length === 0 ||
         body.vehicleId.length > 100 ||
-        !isDateKey(body.scheduledDate)
+        !isDateKey(body.scheduledDate) ||
+        (body.restoreFromBackup !== undefined &&
+          typeof body.restoreFromBackup !== "boolean")
       ) {
         throw new ApiError(400, "차량과 삭제할 세차 날짜를 확인해 주세요.");
       }
+      const restoreFromBackup = body.restoreFromBackup === true;
 
       const existingCancellation = await database
         .prepare(
@@ -2009,11 +2019,13 @@ async function handleApiRequest(
 
       const vehicleRow = await database
         .prepare(
-          "SELECT id, is_active, is_random_schedule, start_date, wash_frequency, weekdays_json FROM vehicles WHERE id = ?",
+          "SELECT id, plate, apartment_name, is_active, is_random_schedule, start_date, wash_frequency, weekdays_json FROM vehicles WHERE id = ?",
         )
         .bind(body.vehicleId)
         .first<{
           id: string;
+          plate: string;
+          apartment_name: string;
           is_active: number;
           is_random_schedule: number;
           start_date: string;
@@ -2088,21 +2100,36 @@ async function handleApiRequest(
         reschedules.find(
           (reschedule) => reschedule.scheduledDate === body.scheduledDate,
         )?.rescheduledDate ?? body.scheduledDate;
+      const isBeyondScheduleHorizon =
+        !isAddition &&
+        scheduleHorizon !== null &&
+        body.scheduledDate > scheduleHorizon.through_date;
+      const hasActiveSchedule = isVehicleScheduledOnDate(
+        scheduleVehicle,
+        currentDate,
+        reschedules,
+        scheduleHorizon?.through_date,
+        cancellations,
+        additions,
+      );
       if (
         !scheduleVehicle.isActive ||
-        (!isAddition &&
-          scheduleHorizon &&
-          body.scheduledDate > scheduleHorizon.through_date) ||
-        !isVehicleScheduledOnDate(
-          scheduleVehicle,
-          currentDate,
-          reschedules,
-          scheduleHorizon?.through_date,
-          cancellations,
-          additions,
-        )
+        isBeyondScheduleHorizon ||
+        (!restoreFromBackup && !hasActiveSchedule)
       ) {
-        throw new ApiError(400, "삭제할 예정 일정을 찾을 수 없습니다.");
+        const formattedPlate = vehicleRow.plate.replace(
+          /^(.*[가-힣])\s*(\d{4})$/u,
+          "$1 $2",
+        );
+        const reason = !scheduleVehicle.isActive
+          ? "차량이 비활성 상태입니다."
+          : isBeyondScheduleHorizon
+            ? `원래 일정이 관리 범위 종료일 ${scheduleHorizon?.through_date} 이후입니다.`
+            : "현재 일정 날짜에 활성 세차 일정이 없습니다. 이미 취소되었거나 다른 일정으로 이동되었는지 확인해 주세요.";
+        throw new ApiError(
+          400,
+          `일정을 삭제할 수 없습니다. 아파트: ${vehicleRow.apartment_name}, 차량번호: ${formattedPlate}, 원래 일정: ${body.scheduledDate}, 현재 일정: ${currentDate}. 사유: ${reason}`,
+        );
       }
 
       const canceledAt = new Date().toISOString();
@@ -2728,11 +2755,13 @@ async function handleApiRequest(
 
       const vehicleRow = await database
         .prepare(
-          "SELECT id, is_active, is_random_schedule, start_date, wash_frequency, weekdays_json FROM vehicles WHERE id = ?",
+          "SELECT id, plate, apartment_name, is_active, is_random_schedule, start_date, wash_frequency, weekdays_json FROM vehicles WHERE id = ?",
         )
         .bind(body.vehicleId)
         .first<{
           id: string;
+          plate: string;
+          apartment_name: string;
           is_active: number;
           is_random_schedule: number;
           start_date: string;
@@ -2813,23 +2842,36 @@ async function handleApiRequest(
       const existingReschedule = reschedules.find(
         (reschedule) => reschedule.scheduledDate === body.scheduledDate,
       );
+      const isSourceDateCanceled = cancellations.some(
+        (cancellation) =>
+          cancellation.scheduledDate === body.scheduledDate,
+      );
+      const isSourceDateRestorable =
+        existingReschedule !== undefined ||
+        isSourceDateCanceled ||
+        isVehicleScheduledOnDate(
+          scheduleVehicle,
+          body.scheduledDate,
+          [],
+          scheduleHorizon?.through_date,
+          cancellations,
+          additions,
+        );
+      const formattedPlate = vehicleRow.plate.replace(
+        /^(.*[가-힣])\s*(\d{4})$/u,
+        "$1 $2",
+      );
       if (
         !scheduleVehicle.isActive ||
-        cancellations.some(
-          (cancellation) =>
-            cancellation.scheduledDate === body.scheduledDate,
-        ) ||
-        (!existingReschedule &&
-          !isVehicleScheduledOnDate(
-            scheduleVehicle,
-            body.scheduledDate,
-            [],
-            scheduleHorizon?.through_date,
-            cancellations,
-            additions,
-          ))
+        !isSourceDateRestorable
       ) {
-        throw new ApiError(400, "수정할 예정 일정을 찾을 수 없습니다.");
+        const reason = !scheduleVehicle.isActive
+          ? "차량이 비활성 상태입니다."
+          : `원래 날짜가 현재 주기 또는 관리 범위 내 예정 일정에 없습니다. 관리 범위 종료일: ${scheduleHorizon?.through_date ?? "미설정"}.`;
+        throw new ApiError(
+          400,
+          `일정을 변경할 수 없습니다. 아파트: ${vehicleRow.apartment_name}, 차량번호: ${formattedPlate}, 원래 일정: ${body.scheduledDate}, 요청 변경: ${body.scheduledDate} → ${body.rescheduledDate}. 사유: ${reason}`,
+        );
       }
 
       const previousDate =
@@ -2837,7 +2879,7 @@ async function handleApiRequest(
       const otherReschedules = reschedules.filter(
         (reschedule) => reschedule.scheduledDate !== body.scheduledDate,
       );
-      if (
+      const hasDateConflict =
         body.rescheduledDate !== body.scheduledDate &&
         body.rescheduledDate !== previousDate &&
         isVehicleScheduledOnDate(
@@ -2847,9 +2889,32 @@ async function handleApiRequest(
           scheduleHorizon?.through_date,
           cancellations,
           additions,
-        )
-      ) {
-        throw new ApiError(409, "해당 날짜에 이미 다른 세차 일정이 있습니다.");
+        );
+      if (hasDateConflict) {
+        const conflictingReschedule = otherReschedules.find(
+          (reschedule) =>
+            reschedule.rescheduledDate === body.rescheduledDate &&
+            !cancellations.some(
+              (cancellation) =>
+                cancellation.scheduledDate === reschedule.scheduledDate,
+            ),
+        );
+        const conflictDescription = conflictingReschedule
+          ? `${additions.some(
+              (addition) =>
+                addition.date === conflictingReschedule.scheduledDate,
+            )
+              ? "추가 일정"
+              : "변경 일정"} ${conflictingReschedule.scheduledDate} → ${conflictingReschedule.rescheduledDate}`
+          : additions.some(
+                (addition) => addition.date === body.rescheduledDate,
+              )
+            ? `추가 일정 ${body.rescheduledDate}`
+            : `정기 일정 ${body.rescheduledDate}`;
+        throw new ApiError(
+          409,
+          `아파트 ${vehicleRow.apartment_name}, 차량 ${formattedPlate}의 ${conflictDescription}과 충돌합니다. 변경 요청: ${body.scheduledDate} → ${body.rescheduledDate}.`,
+        );
       }
 
       const completedAtSource = await database
@@ -2993,6 +3058,15 @@ async function handleApiRequest(
                 updatedAt,
               ),
       ];
+      if (isSourceDateCanceled) {
+        statements.push(
+          database
+            .prepare(
+              "DELETE FROM vehicle_wash_cancellations WHERE vehicle_id = ? AND scheduled_date = ?",
+            )
+            .bind(body.vehicleId, body.scheduledDate),
+        );
+      }
       if (completedAtSource) {
         statements.push(
           database

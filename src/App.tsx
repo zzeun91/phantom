@@ -142,8 +142,8 @@ function shiftDateByMonths(dateKey: string, months: number) {
 
 function defaultScheduleDateRange(dateKey: string) {
   return {
-    startDate: shiftDateByMonths(dateKey, -1),
-    endDate: shiftDateByMonths(dateKey, 3),
+    startDate: shiftDateByMonths(dateKey, -2),
+    endDate: shiftDateByMonths(dateKey, 2),
   };
 }
 
@@ -1156,6 +1156,7 @@ export default function Home() {
     if (!file) return;
     let appliedCount = 0;
     let progressCount = 0;
+    let currentBackupAction = "";
     setIsImportingBackup(true);
     setBackupNotice("");
     try {
@@ -1369,11 +1370,13 @@ export default function Home() {
         label: string,
         action: () => Promise<unknown>,
       ) {
+        currentBackupAction = label;
         setBackupNotice(`${label} (${progressCount + 1}/${actionCount})`);
         setBackupNoticeType("success");
         await action();
         progressCount += 1;
         appliedCount += 1;
+        currentBackupAction = "";
       }
 
       for (const [index, vehicle] of orderedVehicles.entries()) {
@@ -1415,6 +1418,18 @@ export default function Home() {
             horizon.vehicleId,
             horizon.throughDate,
           ),
+        );
+      }
+
+      for (const [index, cancellation] of backupCancellations.entries()) {
+        await applyBackupAction(
+          `삭제 일정 복원 중 (${index + 1}/${backupCancellations.length})`,
+          () =>
+            api.cancelVehicleWashSchedule(
+              cancellation.vehicleId,
+              cancellation.scheduledDate,
+              true,
+            ),
         );
       }
 
@@ -1488,16 +1503,6 @@ export default function Home() {
             ),
         );
       }
-      for (const [index, cancellation] of backupCancellations.entries()) {
-        await applyBackupAction(
-          `삭제 일정 복원 중 (${index + 1}/${backupCancellations.length})`,
-          () =>
-            api.cancelVehicleWashSchedule(
-              cancellation.vehicleId,
-              cancellation.scheduledDate,
-            ),
-        );
-      }
       for (const [index, override] of backupServiceOverrides.entries()) {
         const currentOverride = restoredState.vehicleWashServiceOverrides.find(
           (item) =>
@@ -1524,10 +1529,11 @@ export default function Home() {
       if (appliedCount > 0) {
         await refreshData();
       }
+      const failureMessage = `${currentBackupAction ? `${currentBackupAction} 실패: ` : ""}${errorMessage(error, "백업을 적용하지 못했습니다.")}`;
       setBackupNotice(
         appliedCount > 0
-          ? `${appliedCount}개 항목 적용 후 중단되었습니다. ${errorMessage(error, "백업을 적용하지 못했습니다.")}`
-          : errorMessage(error, "백업을 적용하지 못했습니다."),
+          ? `${appliedCount}개 항목 적용 후 중단되었습니다. ${failureMessage}`
+          : failureMessage,
       );
       setBackupNoticeType("error");
     } finally {
@@ -2464,6 +2470,13 @@ export default function Home() {
         ? remaining
         : [saved, ...remaining];
     });
+    setVehicleWashCancellations((current) =>
+      current.filter(
+        (item) =>
+          item.vehicleId !== vehicleId ||
+          item.scheduledDate !== scheduledDate,
+      ),
+    );
     setVehicleWashRecords((current) => {
       const completedRecord = current.find(
         (item) =>

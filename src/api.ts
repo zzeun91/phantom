@@ -223,10 +223,11 @@ export function postponeVehicleWashSchedule(
 export function cancelVehicleWashSchedule(
   vehicleId: string,
   scheduledDate: string,
+  restoreFromBackup = false,
 ): Promise<VehicleWashCancellation> {
   return request("/api/vehicle-wash-schedule-cancellations", {
     method: "POST",
-    body: jsonBody({ vehicleId, scheduledDate }),
+    body: jsonBody({ vehicleId, scheduledDate, restoreFromBackup }),
   });
 }
 
