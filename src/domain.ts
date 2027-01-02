@@ -234,7 +234,13 @@ export type VehicleWashPostponementResult = {
   vehiclePostponements: VehiclePostponementRecord[];
   vehicleWashMemos: VehicleWashMemo[];
   vehicleWashReschedules: VehicleWashReschedule[];
+  vehicleWashCancellations: VehicleWashCancellation[];
   vehicleWashServiceOverrides: VehicleWashServiceOverride[];
+};
+
+export type VehicleWashRescheduleResult = VehicleWashPostponementResult & {
+  reschedule: VehicleWashReschedule;
+  vehicleStartDate: string;
 };
 
 export type PayrollPayment = {
@@ -340,8 +346,11 @@ export function isVehicleScheduledOnDate(
   ) {
     return false;
   }
-  if (rescheduledOccurrence) {
-    return !canceledScheduleDates.has(rescheduledOccurrence.scheduledDate);
+  if (
+    rescheduledOccurrence &&
+    !canceledScheduleDates.has(rescheduledOccurrence.scheduledDate)
+  ) {
+    return true;
   }
   if (canceledScheduleDates.has(dateKey)) return false;
   if (
@@ -539,6 +548,16 @@ export function getNextManagementPeriodEndDate(
     currentEnd.toISOString().slice(0, 10) !== throughDate
   ) {
     return null;
+  }
+  if (
+    vehicle.managementPeriod === "fourWeeks" ||
+    vehicle.managementPeriod === "eightWeeks"
+  ) {
+    currentEnd.setUTCDate(
+      currentEnd.getUTCDate() +
+        (vehicle.managementPeriod === "fourWeeks" ? 28 : 56),
+    );
+    return currentEnd.toISOString().slice(0, 10);
   }
   currentEnd.setUTCDate(currentEnd.getUTCDate() + 1);
   return getManagementPeriodEndDate(

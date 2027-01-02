@@ -1286,8 +1286,7 @@ button {
   grid-row: 1;
 }
 
-.vehicle-edit-schedule-service-select,
-.vehicle-edit-schedule-service-label {
+.vehicle-edit-schedule-service-select {
   min-width: 0;
   color: #435761;
   font-size: 9px;
@@ -1362,8 +1361,7 @@ button {
   .vehicle-edit-schedule-date-control {
     grid-column: 1 / -1;
   }
-  .vehicle-edit-schedule-service-select,
-  .vehicle-edit-schedule-service-label {
+  .vehicle-edit-schedule-service-select {
     grid-column: 1;
   }
   .vehicle-edit-schedule-entry .schedule-detail-entry-status-select {
@@ -2098,6 +2096,14 @@ button {
 .vehicle-main strong {
   color: #40545f;
   font-size: 11px;
+}
+
+.vehicle-search-highlight {
+  border-radius: 2px;
+  padding: 0 1px;
+  background: #fff0a8;
+  color: #303b40;
+  font-weight: 700;
 }
 
 .vehicle-bundle-plates {

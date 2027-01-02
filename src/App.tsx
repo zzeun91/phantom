@@ -79,6 +79,46 @@ function sortWeekdaysSundayFirst(weekdays: string[]) {
   });
 }
 
+function highlightSearchMatch(text: string, search: string) {
+  const compactSearch = search
+    .trim()
+    .toLocaleLowerCase()
+    .replace(/[\s-]/g, "");
+  if (!compactSearch) return text;
+
+  let compactText = "";
+  let sourceIndex = 0;
+  const sourceRanges: { start: number; end: number }[] = [];
+  for (const character of text) {
+    const start = sourceIndex;
+    sourceIndex += character.length;
+    const compactCharacter = character
+      .toLocaleLowerCase()
+      .replace(/[\s-]/g, "");
+    compactText += compactCharacter;
+    for (let index = 0; index < compactCharacter.length; index += 1) {
+      sourceRanges.push({ start, end: sourceIndex });
+    }
+  }
+
+  const matchStartIndex = compactText.indexOf(compactSearch);
+  if (matchStartIndex < 0) return text;
+  const matchStart = sourceRanges[matchStartIndex]?.start;
+  const matchEnd =
+    sourceRanges[matchStartIndex + compactSearch.length - 1]?.end;
+  if (matchStart === undefined || matchEnd === undefined) return text;
+
+  return (
+    <>
+      {text.slice(0, matchStart)}
+      <mark className="vehicle-search-highlight">
+        {text.slice(matchStart, matchEnd)}
+      </mark>
+      {text.slice(matchEnd)}
+    </>
+  );
+}
+
 const SERVICE_FILTER_OPTIONS: Service[] = [
   "standard",
   "interior",
@@ -3002,6 +3042,10 @@ export default function Home() {
       ...current.filter((item) => item.vehicleId !== vehicleId),
       ...saved.vehicleWashReschedules,
     ]);
+    setVehicleWashCancellations((current) => [
+      ...current.filter((item) => item.vehicleId !== vehicleId),
+      ...saved.vehicleWashCancellations,
+    ]);
     setVehicleWashServiceOverrides((current) => [
       ...current.filter((item) => item.vehicleId !== vehicleId),
       ...saved.vehicleWashServiceOverrides,
@@ -3032,28 +3076,23 @@ export default function Home() {
     scheduledDate: string,
     rescheduledDate: string,
   ): Promise<VehicleWashReschedule> {
-    const previousDate =
-      vehicleWashReschedules.find(
-        (item) =>
-          item.vehicleId === vehicleId &&
-          item.scheduledDate === scheduledDate,
-      )?.rescheduledDate ?? scheduledDate;
     const saved = await api.setVehicleWashReschedule(
       vehicleId,
       scheduledDate,
       rescheduledDate,
+      true,
     );
-    const sourceDates = new Set([scheduledDate, previousDate]);
-    setVehicleWashReschedules((current) => {
-      const remaining = current.filter(
-        (item) =>
-          item.vehicleId !== vehicleId ||
-          item.scheduledDate !== scheduledDate,
-      );
-      return saved.scheduledDate === saved.rescheduledDate
-        ? remaining
-        : [saved, ...remaining];
-    });
+    setVehicleWashReschedules((current) => [
+      ...current.filter((item) => item.vehicleId !== vehicleId),
+      ...saved.vehicleWashReschedules,
+    ]);
+    setVehicles((current) =>
+      current.map((vehicle) =>
+        vehicle.id === vehicleId
+          ? { ...vehicle, startDate: saved.vehicleStartDate }
+          : vehicle,
+      ),
+    );
     setVehicleWashCancellations((current) =>
       current.filter(
         (item) =>
@@ -3061,107 +3100,23 @@ export default function Home() {
           item.scheduledDate !== scheduledDate,
       ),
     );
-    setVehicleWashRecords((current) => {
-      const completedRecord = current.find(
-        (item) =>
-        item.vehicleId === vehicleId && sourceDates.has(item.date),
-      );
-      const remaining = current.filter(
-        (item) =>
-        item.vehicleId !== vehicleId || !sourceDates.has(item.date),
-      );
-      return completedRecord
-        ? [{ ...completedRecord, date: saved.rescheduledDate }, ...remaining]
-        : remaining;
-    });
-    setVehiclePostponements((current) => {
-      const completedPostponement = current.find(
-        (item) =>
-        item.vehicleId === vehicleId &&
-        sourceDates.has(item.date) &&
-        item.status === "postponed_completed",
-      );
-      const remaining = current.filter(
-        (item) =>
-        item.vehicleId !== vehicleId || !sourceDates.has(item.date),
-      );
-      return completedPostponement
-        ? [
-          {
-            ...completedPostponement,
-            date: saved.rescheduledDate,
-            updatedAt: saved.updatedAt,
-          },
-          ...remaining,
-        ]
-        : remaining;
-    });
-    const memoSourceDates = new Set(
-      [scheduledDate, previousDate].filter(
-        (date) => date !== rescheduledDate,
-      ),
-    );
-    setVehicleWashMemos((current) => {
-      const sourceMemos = current.filter(
-        (item) =>
-          item.vehicleId === vehicleId && memoSourceDates.has(item.date),
-      );
-      if (sourceMemos.length === 0) return current;
-      const movedNote = combineWashMemoText(
-        ...sourceMemos.flatMap((item) => [item.memo, item.specialNote]),
-      );
-      const movedMemo: VehicleWashMemo = {
-        ...sourceMemos[0],
-        date: rescheduledDate,
-        memo: "",
-        specialNote: movedNote,
-        updatedAt: saved.updatedAt,
-      };
-      return [
-        movedMemo,
-        ...current.filter(
-          (item) =>
-            item.vehicleId !== vehicleId || !memoSourceDates.has(item.date),
-        ),
-      ];
-    });
-    const serviceOverrideSourceDates = new Set(
-      [scheduledDate, previousDate].filter(
-        (date) => date !== rescheduledDate,
-      ),
-    );
-    setVehicleWashServiceOverrides((current) => {
-      const sourceOverrideDates = new Set(serviceOverrideSourceDates);
-      const currentOverride =
-        current.find(
-          (item) =>
-            item.vehicleId === vehicleId &&
-            sourceOverrideDates.has(item.date) &&
-            item.date === previousDate,
-        ) ??
-        current.find(
-          (item) =>
-            item.vehicleId === vehicleId &&
-            item.date === scheduledDate &&
-            sourceOverrideDates.has(item.date),
-        );
-      const remaining = current.filter(
-        (item) =>
-          item.vehicleId !== vehicleId ||
-          !serviceOverrideSourceDates.has(item.date),
-      );
-      return currentOverride
-        ? [
-            {
-              ...currentOverride,
-              date: rescheduledDate,
-              updatedAt: saved.updatedAt,
-            },
-            ...remaining,
-          ]
-        : remaining;
-    });
-    return saved;
+    setVehicleWashRecords((current) => [
+      ...current.filter((item) => item.vehicleId !== vehicleId),
+      ...saved.vehicleWashRecords,
+    ]);
+    setVehiclePostponements((current) => [
+      ...current.filter((item) => item.vehicleId !== vehicleId),
+      ...saved.vehiclePostponements,
+    ]);
+    setVehicleWashMemos((current) => [
+      ...current.filter((item) => item.vehicleId !== vehicleId),
+      ...saved.vehicleWashMemos,
+    ]);
+    setVehicleWashServiceOverrides((current) => [
+      ...current.filter((item) => item.vehicleId !== vehicleId),
+      ...saved.vehicleWashServiceOverrides,
+    ]);
+    return saved.reschedule;
   }
 
   async function handleAddVehicleWashSchedule(
@@ -3190,10 +3145,22 @@ export default function Home() {
   async function handleExtendVehicleSchedulePeriod(
     vehicleId: string,
   ): Promise<VehicleScheduleHorizon> {
-    const saved = await api.extendVehicleSchedulePeriod(vehicleId);
+    const {
+      horizon: saved,
+      vehicleWashCancellations: savedCancellations,
+      vehicleWashReschedules: savedReschedules,
+    } = await api.extendVehicleSchedulePeriod(vehicleId);
     setVehicleScheduleHorizons((current) => [
       ...current.filter((item) => item.vehicleId !== vehicleId),
       saved,
+    ]);
+    setVehicleWashCancellations((current) => [
+      ...current.filter((item) => item.vehicleId !== vehicleId),
+      ...savedCancellations,
+    ]);
+    setVehicleWashReschedules((current) => [
+      ...current.filter((item) => item.vehicleId !== vehicleId),
+      ...savedReschedules,
     ]);
     return saved;
   }
@@ -4755,7 +4722,12 @@ export default function Home() {
                       key={apartment.value}
                     >
                       <div className="vehicle-apartment-heading">
-                        <h3>{apartmentLabel(apartment.value)}</h3>
+                        <h3>
+                          {highlightSearchMatch(
+                            apartmentLabel(apartment.value),
+                            vehicleSearch,
+                          )}
+                        </h3>
                         <span>
                           {apartmentVehicles.length}대 · 진행 {activeCount}대 · 중단{" "}
                           {apartmentVehicles.length - activeCount}대
@@ -4814,36 +4786,44 @@ export default function Home() {
                                 </span>
                                 <span className="vehicle-main">
                                   <strong className={vehiclePlateClassName(vehicle.plate)}>
-                                    {formatVehiclePlate(vehicle.plate)}
+                                    {highlightSearchMatch(
+                                      formatVehiclePlate(vehicle.plate),
+                                      vehicleSearch,
+                                    )}
                                     {groupVehicles.length > 0 && (
                                       <span className="vehicle-bundle-plates">
-                                        {" "}
-                                        · 묶음{" "}
-                                        {groupVehicles
-                                          .map((item) => item.plate.slice(-4))
-                                          .join(", ")}
+                                        {highlightSearchMatch(
+                                          ` · 묶음 ${groupVehicles
+                                            .map((item) => item.plate.slice(-4))
+                                            .join(", ")}`,
+                                          vehicleSearch,
+                                        )}
                                       </span>
                                     )}
                                     {paymentVehicle.paymentMethod === "transfer" &&
                                       paymentVehicle.payerNames.length > 0 && (
                                         <span className="vehicle-payer-names">
-                                          {" "}
-                                          · 입금자명{" "}
-                                          {paymentVehicle.payerNames.join(", ")}
+                                          {highlightSearchMatch(
+                                            ` · 입금자명 ${paymentVehicle.payerNames.join(", ")}`,
+                                            vehicleSearch,
+                                          )}
                                         </span>
                                       )}
                                   </strong>
                                   <span>
-                                    {[
-                                      vehicle.model,
-                                      vehicleSizeLabel(vehicle.vehicleSize),
-                                      vehicle.apartmentBuilding
-                                        ? `${vehicle.apartmentBuilding}동`
-                                        : "",
-                                      vehicle.parkingFloor,
-                                    ]
-                                      .filter(Boolean)
-                                      .join(" · ")}
+                                    {highlightSearchMatch(
+                                      [
+                                        vehicle.model,
+                                        vehicleSizeLabel(vehicle.vehicleSize),
+                                        vehicle.apartmentBuilding
+                                          ? `${vehicle.apartmentBuilding}동`
+                                          : "",
+                                        vehicle.parkingFloor,
+                                      ]
+                                        .filter(Boolean)
+                                        .join(" · "),
+                                      vehicleSearch,
+                                    )}
                                   </span>
                                   <small className="vehicle-cost-summary">
                                     {vehicleCostBasisLabel(vehicle)} 기준{" "}
@@ -5463,50 +5443,53 @@ function VehicleEditSchedulePanel({
   const serviceOverrides = vehicleWashServiceOverrides.filter(
     (item) => item.vehicleId === vehicle.id,
   );
+  const allVehicleRecords = vehicleWashRecords.filter(
+    (item) => item.vehicleId === vehicle.id,
+  );
+  const allVehiclePostponements = vehiclePostponements.filter(
+    (item) => item.vehicleId === vehicle.id,
+  );
+  const allVehicleMemos = vehicleWashMemos.filter(
+    (item) => item.vehicleId === vehicle.id,
+  );
   const latestScheduleDate = [
     scheduleThroughDate,
     ...reschedules.map((item) => item.rescheduledDate),
     ...additions.map((item) => item.date),
-    ...vehicleWashRecords
-      .filter((item) => item.vehicleId === vehicle.id)
-      .map((item) => item.date),
-    ...vehiclePostponements
-      .filter((item) => item.vehicleId === vehicle.id)
-      .map((item) => item.date),
-    ...vehicleWashMemos
-      .filter((item) => item.vehicleId === vehicle.id)
-      .map((item) => item.date),
+    ...allVehicleRecords.map((item) => item.date),
+    ...allVehiclePostponements.map((item) => item.date),
+    ...allVehicleMemos.map((item) => item.date),
   ].reduce((latest, date) => (date > latest ? date : latest), "");
-  useEffect(() => {
-    if (!latestScheduleDate || latestScheduleDate <= scheduleDateRange.endDate) {
-      return;
-    }
-    setScheduleDateRange((current) =>
-      current.endDate < latestScheduleDate
-        ? { ...current, endDate: latestScheduleDate }
-        : current,
-    );
-    setScheduleDateRangeDraft((current) =>
-      current.endDate < latestScheduleDate
-        ? { ...current, endDate: latestScheduleDate }
-        : current,
-    );
-  }, [latestScheduleDate, scheduleDateRange.endDate]);
-  const records = vehicleWashRecords.filter(
+  const firstCalendarDate = [
+    vehicle.startDate,
+    ...reschedules.map((item) => item.rescheduledDate),
+    ...additions.map((item) => item.date),
+    ...allVehicleRecords.map((item) => item.date),
+    ...allVehiclePostponements.map((item) => item.date),
+    ...allVehicleMemos.map((item) => item.date),
+  ].reduce(
+    (earliest, date) => (date < earliest ? date : earliest),
+    vehicle.startDate,
+  );
+  const calendarEndDate = latestScheduleDate || firstCalendarDate;
+  const calendarStartTimestamp = new Date(
+    `${firstCalendarDate}T00:00:00.000Z`,
+  ).getTime();
+  const calendarEndTimestamp = new Date(
+    `${calendarEndDate}T00:00:00.000Z`,
+  ).getTime();
+  const records = allVehicleRecords.filter(
     (item) =>
-      item.vehicleId === vehicle.id &&
       item.date >= dateRange.startDate &&
       item.date <= dateRange.endDate,
   );
-  const postponements = vehiclePostponements.filter(
+  const postponements = allVehiclePostponements.filter(
     (item) =>
-      item.vehicleId === vehicle.id &&
       item.date >= dateRange.startDate &&
       item.date <= dateRange.endDate,
   );
-  const memos = vehicleWashMemos.filter(
+  const memos = allVehicleMemos.filter(
     (item) =>
-      item.vehicleId === vehicle.id &&
       item.date >= dateRange.startDate &&
       item.date <= dateRange.endDate,
   );
@@ -5708,11 +5691,66 @@ function VehicleEditSchedulePanel({
   const calendarStartOffset = calendarMonthDate.getUTCDay();
   const calendarCellCount =
     Math.ceil((calendarStartOffset + calendarDayCount) / 7) * 7;
-  const calendarEntryByDate = new Map(
-    entries.map((entry) => [entry.date, entry]),
+  const calendarDates = new Set([
+    ...allVehicleRecords.map((item) => item.date),
+    ...allVehiclePostponements.map((item) => item.date),
+    ...allVehicleMemos.map((item) => item.date),
+  ]);
+  for (
+    let timestamp = calendarStartTimestamp;
+    timestamp <= calendarEndTimestamp;
+    timestamp += 24 * 60 * 60 * 1000
+  ) {
+    const date = new Date(timestamp).toISOString().slice(0, 10);
+    if (
+      isVehicleScheduledOnDate(
+        scheduledVehicle,
+        date,
+        reschedules,
+        scheduleThroughDate,
+        cancellations,
+        additions,
+      )
+    ) {
+      calendarDates.add(date);
+    }
+  }
+  const calendarCompletedDates = new Set([
+    ...allVehicleRecords.map((item) => item.date),
+    ...allVehiclePostponements
+      .filter((item) => item.status === "postponed_completed")
+      .map((item) => item.date),
+  ]);
+  const calendarPostponementsByDate = new Map(
+    allVehiclePostponements.map((item) => [item.date, item]),
   );
-  const firstCalendarMonth = dateRange.startDate.slice(0, 7);
-  const lastCalendarMonth = dateRange.endDate.slice(0, 7);
+  const calendarEntryByDate = new Map<
+    string,
+    { date: string; status: VehicleWashStatus }
+  >();
+  for (const date of calendarDates) {
+    const postponement = calendarPostponementsByDate.get(date);
+    const status: VehicleWashStatus =
+      postponement?.status === "postponed_completed"
+        ? "postponed_completed"
+        : calendarCompletedDates.has(date)
+          ? "completed"
+          : postponement
+            ? "postponed"
+            : "scheduled";
+    calendarEntryByDate.set(date, { date, status });
+  }
+  const firstCalendarMonth = firstCalendarDate.slice(0, 7);
+  const lastCalendarMonth = calendarEndDate.slice(0, 7);
+  useEffect(() => {
+    setVisibleScheduleMonth((currentMonth) =>
+      currentMonth < firstCalendarMonth
+        ? firstCalendarMonth
+        : currentMonth > lastCalendarMonth
+          ? lastCalendarMonth
+          : currentMonth,
+    );
+  }, [firstCalendarMonth, lastCalendarMonth]);
   const canExtendSchedulePeriod =
     isActive &&
     vehicle.isRandomSchedule !== true &&
@@ -5746,21 +5784,6 @@ function VehicleEditSchedulePanel({
   function applyScheduleDateRange() {
     if (!isScheduleDateRangeValid) return;
     setScheduleDateRange(scheduleDateRangeDraft);
-    const firstMonth = scheduleDateRangeDraft.startDate.slice(0, 7);
-    const lastMonth = scheduleDateRangeDraft.endDate.slice(0, 7);
-    setVisibleScheduleMonth((currentMonth) =>
-      currentMonth < firstMonth
-        ? firstMonth
-        : currentMonth > lastMonth
-          ? lastMonth
-          : currentMonth,
-    );
-    setSelectedScheduleDate((currentDate) =>
-      currentDate < scheduleDateRangeDraft.startDate ||
-      currentDate > scheduleDateRangeDraft.endDate
-        ? scheduleDateRangeDraft.startDate
-        : currentDate,
-    );
   }
 
   async function changeScheduleDate(
@@ -6013,6 +6036,15 @@ function VehicleEditSchedulePanel({
     setNotice("");
     try {
       const saved = await onVehicleSchedulePeriodExtend(vehicle.id);
+      const nextRange = {
+        startDate:
+          scheduleDateRange.startDate > saved.throughDate
+            ? saved.throughDate
+            : scheduleDateRange.startDate,
+        endDate: saved.throughDate,
+      };
+      setScheduleDateRange(nextRange);
+      setScheduleDateRangeDraft(nextRange);
       setNotice(
         `다음 관리 주기 일정을 ${formatScheduleDate(saved.throughDate)}까지 추가했습니다.`,
       );
@@ -6102,8 +6134,6 @@ function VehicleEditSchedulePanel({
               }
               const date = `${visibleScheduleMonth}-${String(day).padStart(2, "0")}`;
               const entry = calendarEntryByDate.get(date);
-              const isInDateRange =
-                date >= dateRange.startDate && date <= dateRange.endDate;
               return (
                 <button
                   aria-label={`${formatScheduleDate(date)}${entry ? `, ${vehicleWashStatusLabel(entry.status)}` : ""}`}
@@ -6119,7 +6149,6 @@ function VehicleEditSchedulePanel({
                   ]
                     .filter(Boolean)
                     .join(" ")}
-                  disabled={!isInDateRange}
                   key={date}
                   onClick={() => setSelectedScheduleDate(date)}
                   type="button"
@@ -6256,7 +6285,6 @@ function VehicleEditSchedulePanel({
                       <div
                         className={`vehicle-edit-schedule-entry${startsManagementPeriod ? " vehicle-edit-schedule-entry-period-start" : ""}${entry.date === selectedScheduleDate ? " vehicle-edit-schedule-entry-selected" : ""}`}
                       >
-                      {entry.canReschedule ? (
                         <div className="vehicle-edit-schedule-date-control">
                           <label className="vehicle-edit-schedule-date">
                             <span className="visually-hidden">
@@ -6264,19 +6292,28 @@ function VehicleEditSchedulePanel({
                             </span>
                             <input
                               aria-label={`${formatScheduleDate(entry.date)} 일정 날짜 수정`}
-                              disabled={pendingScheduleKey !== null}
+                              disabled={
+                                !entry.canReschedule ||
+                                pendingScheduleKey !== null
+                              }
                               onChange={(event) => {
-                                const selectedDate = event.currentTarget.value;
+                                const selectedDate =
+                                  event.currentTarget.value;
                                 setScheduleDateDrafts((current) => ({
                                   ...current,
                                   [entry.date]: selectedDate,
                                 }));
                               }}
                               type="date"
-                              value={scheduleDateDraft ?? entry.date}
+                              value={
+                                entry.canReschedule
+                                  ? scheduleDateDraft ?? entry.date
+                                  : entry.date
+                              }
                             />
                           </label>
-                          {scheduleDateDraft &&
+                          {entry.canReschedule &&
+                            scheduleDateDraft &&
                             scheduleDateDraft !== entry.date && (
                               <button
                                 aria-label={`${formatScheduleDate(entry.date)} 변경한 일정 날짜 저장`}
@@ -6291,16 +6328,13 @@ function VehicleEditSchedulePanel({
                               </button>
                             )}
                         </div>
-                      ) : (
-                        <time dateTime={entry.date}>
-                          {formatScheduleDate(entry.date)}
-                        </time>
-                      )}
-                      {entry.canChangeService ? (
                         <select
                           aria-label={`${formatScheduleDate(entry.date)} 세차 종류`}
                           className={`vehicle-edit-schedule-service-select vehicle-edit-schedule-service-${entry.service}`}
-                          disabled={pendingScheduleKey !== null}
+                          disabled={
+                            !entry.canChangeService ||
+                            pendingScheduleKey !== null
+                          }
                           onChange={(event) => {
                             if (
                               event.target.value === "standard" ||
@@ -6321,58 +6355,56 @@ function VehicleEditSchedulePanel({
                           <option value="interior">내부만</option>
                           <option value="simple">간편</option>
                         </select>
-                      ) : (
-                        <span
-                          className={`vehicle-edit-schedule-service-label vehicle-edit-schedule-service-${entry.service}`}
-                        >
-                          {serviceLabel(entry.service)}
-                        </span>
-                      )}
-                      <select
-                        aria-label={`${formatScheduleDate(entry.date)} 세차 상태`}
-                        className={`schedule-detail-entry-status-select schedule-detail-status-select-${entry.status}`}
-                        disabled={pendingStatusKey !== null}
-                        onChange={(event) => {
-                          if (isVehicleWashStatus(event.target.value)) {
-                            selectScheduleStatus(entry, event.target.value);
+                        <select
+                          aria-label={`${formatScheduleDate(entry.date)} 세차 상태`}
+                          className={`schedule-detail-entry-status-select schedule-detail-status-select-${entry.status}`}
+                          disabled={pendingStatusKey !== null}
+                          onChange={(event) => {
+                            if (isVehicleWashStatus(event.target.value)) {
+                              selectScheduleStatus(entry, event.target.value);
+                            }
+                          }}
+                          value={
+                            entry.status === "postponed_completed"
+                              ? "completed"
+                              : entry.status
                           }
-                        }}
-                        value={
-                          entry.status === "postponed_completed"
-                            ? "completed"
-                            : entry.status
-                        }
-                      >
-                        <option value="scheduled">세차 예정</option>
-                        <option
-                          disabled={
-                            isFutureDate &&
-                            entry.status !== "completed" &&
-                            entry.status !== "postponed_completed"
-                          }
-                          value="completed"
                         >
-                          세차 완료
-                        </option>
-                        <option value="postponed">일정 연기</option>
-                      </select>
-                      <WashMemoDisplay
-                        dateLabel={formatScheduleDate(entry.date)}
-                        label="특이 사항"
-                        memo={entry.memo}
-                        onEdit={() => openScheduleMemo(entry, "special-note")}
-                      />
-                      {entry.canDelete && (
+                          <option value="scheduled">세차 예정</option>
+                          <option
+                            disabled={
+                              isFutureDate &&
+                              entry.status !== "completed" &&
+                              entry.status !== "postponed_completed"
+                            }
+                            value="completed"
+                          >
+                            세차 완료
+                          </option>
+                          <option value="postponed">일정 연기</option>
+                        </select>
+                        <WashMemoDisplay
+                          dateLabel={formatScheduleDate(entry.date)}
+                          label="특이 사항"
+                          memo={entry.memo}
+                          onEdit={() =>
+                            openScheduleMemo(entry, "special-note")
+                          }
+                        />
                         <button
                           aria-label={`${formatScheduleDate(entry.date)} 세차 일정 삭제`}
                           className="vehicle-edit-schedule-delete"
-                          disabled={isPending}
+                          disabled={!entry.canDelete || isPending}
                           onClick={() => void deleteSchedule(entry)}
+                          title={
+                            entry.canDelete
+                              ? undefined
+                              : "현재 활성 일정만 삭제할 수 있습니다."
+                          }
                           type="button"
                         >
                           {isPending ? "처리 중..." : "일정 삭제"}
                         </button>
-                      )}
                       </div>
                       {managementPeriodError &&
                         !managementPeriodErrorReads.keys.has(

@@ -31,6 +31,7 @@ import type {
   VehicleWashAddition,
   VehicleWashCancellation,
   VehicleWashReschedule,
+  VehicleWashRescheduleResult,
   VehicleWashPostponementResult,
   VehicleWashStatusResult,
   VehicleWashRecord,
@@ -2171,7 +2172,7 @@ async function handleApiRequest(
 
       const vehicle = await database
         .prepare(
-          "SELECT id, is_active, management_period, wash_frequency, is_random_schedule, start_date FROM vehicles WHERE id = ?",
+          "SELECT id, is_active, management_period, wash_frequency, is_random_schedule, weekdays_json, monthly_day, start_date FROM vehicles WHERE id = ?",
         )
         .bind(body.vehicleId)
         .first<{
@@ -2180,6 +2181,8 @@ async function handleApiRequest(
           management_period: ManagementPeriod;
           wash_frequency: WashFrequency;
           is_random_schedule: number;
+          weekdays_json: string;
+          monthly_day: number | null;
           start_date: string;
         }>();
       if (!vehicle) {
@@ -2204,30 +2207,179 @@ async function handleApiRequest(
         );
       }
 
+      const [rescheduleRows, cancellationRows, additionRows] =
+        await Promise.all([
+          database
+            .prepare(
+              "SELECT vehicle_id, scheduled_date, rescheduled_date, updated_at FROM vehicle_wash_reschedules WHERE vehicle_id = ?",
+            )
+            .bind(body.vehicleId)
+            .all<VehicleWashRescheduleRow>(),
+          database
+            .prepare(
+              "SELECT vehicle_id, scheduled_date, canceled_at FROM vehicle_wash_cancellations WHERE vehicle_id = ?",
+            )
+            .bind(body.vehicleId)
+            .all<VehicleWashCancellationRow>(),
+          database
+            .prepare(
+              "SELECT vehicle_id, date, created_at FROM vehicle_wash_schedule_additions WHERE vehicle_id = ?",
+            )
+            .bind(body.vehicleId)
+            .all<VehicleWashAdditionRow>(),
+        ]);
+      const reschedules: VehicleWashReschedule[] = rescheduleRows.results.map(
+        (row) => ({
+          vehicleId: row.vehicle_id,
+          scheduledDate: row.scheduled_date,
+          rescheduledDate: row.rescheduled_date,
+          updatedAt: row.updated_at,
+        }),
+      );
+      const cancellations: VehicleWashCancellation[] =
+        cancellationRows.results.map((row) => ({
+          vehicleId: row.vehicle_id,
+          scheduledDate: row.scheduled_date,
+          canceledAt: row.canceled_at,
+        }));
+      const additions: VehicleWashAddition[] = additionRows.results.map(
+        (row) => ({
+          vehicleId: row.vehicle_id,
+          date: row.date,
+          createdAt: row.created_at,
+        }),
+      );
+      const vehicleSchedule = {
+        id: vehicle.id,
+        isActive: vehicle.is_active === 1,
+        managementPeriod: vehicle.management_period,
+        washFrequency: vehicle.wash_frequency,
+        isRandomSchedule: vehicle.is_random_schedule === 1,
+        weekdays: parseJsonArray(vehicle.weekdays_json, isString),
+        monthlyDay: vehicle.monthly_day,
+        startDate: vehicle.start_date,
+      };
+      let latestActiveDate: string | null = null;
+      const activeExceptionDates = [
+        ...reschedules.map((reschedule) => reschedule.rescheduledDate),
+        ...additions.map((addition) => addition.date),
+      ];
+      for (const dateKey of activeExceptionDates) {
+        if (
+          (!latestActiveDate || dateKey > latestActiveDate) &&
+          isVehicleScheduledOnDate(
+            vehicleSchedule,
+            dateKey,
+            reschedules,
+            undefined,
+            cancellations,
+            additions,
+          )
+        ) {
+          latestActiveDate = dateKey;
+        }
+      }
+      const scanDate = new Date(`${horizon.through_date}T00:00:00.000Z`);
+      const firstScheduleDate = new Date(
+        `${vehicle.start_date}T00:00:00.000Z`,
+      );
+      while (
+        Number.isFinite(scanDate.getTime()) &&
+        Number.isFinite(firstScheduleDate.getTime()) &&
+        scanDate >= firstScheduleDate
+      ) {
+        const dateKey = scanDate.toISOString().slice(0, 10);
+        if (
+          isVehicleScheduledOnDate(
+            vehicleSchedule,
+            dateKey,
+            reschedules,
+            undefined,
+            cancellations,
+            additions,
+          )
+        ) {
+          if (!latestActiveDate || dateKey > latestActiveDate) {
+            latestActiveDate = dateKey;
+          }
+          break;
+        }
+        scanDate.setUTCDate(scanDate.getUTCDate() - 1);
+      }
+      const hasCanceledTail =
+        latestActiveDate !== null &&
+        cancellations.some(
+          (cancellation) =>
+            cancellation.scheduledDate > latestActiveDate &&
+            cancellation.scheduledDate <= horizon.through_date,
+        );
+      const hasRescheduledTail =
+        latestActiveDate !== null &&
+        reschedules.some(
+          (reschedule) =>
+            reschedule.scheduledDate > latestActiveDate &&
+            reschedule.scheduledDate <= horizon.through_date,
+        );
+      const extensionAnchor =
+        latestActiveDate !== null &&
+        (latestActiveDate > horizon.through_date ||
+          hasCanceledTail ||
+          hasRescheduledTail)
+          ? latestActiveDate
+          : horizon.through_date;
       const nextThroughDate = getNextManagementPeriodEndDate(
-        {
-          managementPeriod: vehicle.management_period,
-          washFrequency: vehicle.wash_frequency,
-          startDate: vehicle.start_date,
-        },
-        horizon.through_date,
+        vehicleSchedule,
+        extensionAnchor,
       );
       if (!nextThroughDate) {
         throw new Error("다음 관리 주기 종료일을 계산할 수 없습니다.");
       }
 
       const updatedAt = new Date().toISOString();
-      const updateResult = await database
-        .prepare(
-          "UPDATE vehicle_schedule_horizons SET through_date = ?, updated_at = ? WHERE vehicle_id = ? AND through_date = ?",
-        )
-        .bind(
-          nextThroughDate,
-          updatedAt,
-          body.vehicleId,
-          horizon.through_date,
-        )
-        .run();
+      const statements = [
+        database
+          .prepare(
+            "UPDATE vehicle_schedule_horizons SET through_date = ?, updated_at = ? WHERE vehicle_id = ? AND through_date = ?",
+          )
+          .bind(
+            nextThroughDate,
+            updatedAt,
+            body.vehicleId,
+            horizon.through_date,
+          ),
+      ];
+      if (extensionAnchor < nextThroughDate) {
+        statements.push(
+          database
+            .prepare(
+              "DELETE FROM vehicle_wash_cancellations WHERE vehicle_id = ? AND scheduled_date > ? AND scheduled_date <= ? AND EXISTS (SELECT 1 FROM vehicle_schedule_horizons WHERE vehicle_id = ? AND through_date = ?)",
+            )
+            .bind(
+              body.vehicleId,
+              extensionAnchor,
+              nextThroughDate,
+              body.vehicleId,
+              nextThroughDate,
+            ),
+        );
+        if (hasRescheduledTail) {
+          statements.push(
+            database
+              .prepare(
+                "DELETE FROM vehicle_wash_reschedules WHERE vehicle_id = ? AND scheduled_date > ? AND scheduled_date <= ? AND rescheduled_date <= ? AND EXISTS (SELECT 1 FROM vehicle_schedule_horizons WHERE vehicle_id = ? AND through_date = ?)",
+              )
+              .bind(
+                body.vehicleId,
+                extensionAnchor,
+                nextThroughDate,
+                extensionAnchor,
+                body.vehicleId,
+                nextThroughDate,
+              ),
+          );
+        }
+      }
+      const [updateResult] = await database.batch(statements);
       if (updateResult.meta.changes !== 1) {
         throw new ApiError(
           409,
@@ -2235,11 +2387,41 @@ async function handleApiRequest(
         );
       }
 
+      const [remainingCancellations, remainingReschedules] =
+        await Promise.all([
+          database
+            .prepare(
+              "SELECT vehicle_id, scheduled_date, canceled_at FROM vehicle_wash_cancellations WHERE vehicle_id = ?",
+            )
+            .bind(body.vehicleId)
+            .all<VehicleWashCancellationRow>(),
+          database
+            .prepare(
+              "SELECT vehicle_id, scheduled_date, rescheduled_date, updated_at FROM vehicle_wash_reschedules WHERE vehicle_id = ?",
+            )
+            .bind(body.vehicleId)
+            .all<VehicleWashRescheduleRow>(),
+        ]);
       return jsonResponse({
-        vehicleId: body.vehicleId,
-        throughDate: nextThroughDate,
-        updatedAt,
-      } satisfies VehicleScheduleHorizon);
+        horizon: {
+          vehicleId: body.vehicleId,
+          throughDate: nextThroughDate,
+          updatedAt,
+        } satisfies VehicleScheduleHorizon,
+        vehicleWashCancellations: remainingCancellations.results.map(
+          (row) => ({
+            vehicleId: row.vehicle_id,
+            scheduledDate: row.scheduled_date,
+            canceledAt: row.canceled_at,
+          }),
+        ),
+        vehicleWashReschedules: remainingReschedules.results.map((row) => ({
+          vehicleId: row.vehicle_id,
+          scheduledDate: row.scheduled_date,
+          rescheduledDate: row.rescheduled_date,
+          updatedAt: row.updated_at,
+        })),
+      });
     }
 
     if (
@@ -2740,6 +2922,16 @@ async function handleApiRequest(
         });
       }
 
+      const shadowedRecurringDates = new Set(
+        moves
+          .filter((move) => move.previousDate !== move.scheduledDate)
+          .map((move) => move.previousDate)
+          .filter(
+            (date) =>
+              isRecurringRoot(date) &&
+              !reschedules.some((item) => item.scheduledDate === date),
+          ),
+      );
       const allSourceDates = new Set<string>(
         moves.flatMap((move) => [move.scheduledDate, move.previousDate]),
       );
@@ -2795,6 +2987,13 @@ async function handleApiRequest(
         moves.map((move) => move.scheduledDate),
       );
       const statements = [
+        ...[...shadowedRecurringDates].map((date) =>
+          database
+            .prepare(
+              "INSERT INTO vehicle_wash_cancellations (vehicle_id, scheduled_date, canceled_at) VALUES (?, ?, ?) ON CONFLICT(vehicle_id, scheduled_date) DO NOTHING",
+            )
+            .bind(body.vehicleId, date, updatedAt),
+        ),
         ...[...movingRescheduleRoots].map((date) =>
           database
             .prepare(
@@ -2941,6 +3140,7 @@ async function handleApiRequest(
         updatedPostponementRows,
         updatedMemoRows,
         updatedRescheduleRows,
+        updatedCancellationRows,
         updatedServiceOverrideRows,
       ] = await Promise.all([
         database
@@ -2967,6 +3167,12 @@ async function handleApiRequest(
           )
           .bind(body.vehicleId)
           .all<VehicleWashRescheduleRow>(),
+        database
+          .prepare(
+            "SELECT vehicle_id, scheduled_date, canceled_at FROM vehicle_wash_cancellations WHERE vehicle_id = ?",
+          )
+          .bind(body.vehicleId)
+          .all<VehicleWashCancellationRow>(),
         database
           .prepare(
             "SELECT vehicle_id, date, service, updated_at FROM vehicle_wash_service_overrides WHERE vehicle_id = ?",
@@ -2999,6 +3205,13 @@ async function handleApiRequest(
           rescheduledDate: row.rescheduled_date,
           updatedAt: row.updated_at,
         })),
+        vehicleWashCancellations: updatedCancellationRows.results.map(
+          (row) => ({
+            vehicleId: row.vehicle_id,
+            scheduledDate: row.scheduled_date,
+            canceledAt: row.canceled_at,
+          }),
+        ),
         vehicleWashServiceOverrides: updatedServiceOverrideRows.results.map(
           (row) => ({
             vehicleId: row.vehicle_id,
@@ -3022,7 +3235,9 @@ async function handleApiRequest(
         body.vehicleId.length === 0 ||
         body.vehicleId.length > 100 ||
         !isDateKey(body.scheduledDate) ||
-        !isDateKey(body.rescheduledDate)
+        !isDateKey(body.rescheduledDate) ||
+        (body.cascadeFuture !== undefined &&
+          typeof body.cascadeFuture !== "boolean")
       ) {
         throw new ApiError(400, "차량과 변경할 세차 날짜를 확인해 주세요.");
       }
@@ -3152,187 +3367,285 @@ async function handleApiRequest(
 
       const previousDate =
         existingReschedule?.rescheduledDate ?? body.scheduledDate;
-      const otherReschedules = reschedules.filter(
-        (reschedule) => reschedule.scheduledDate !== body.scheduledDate,
-      );
-      const hasDateConflict =
-        body.rescheduledDate !== body.scheduledDate &&
-        body.rescheduledDate !== previousDate &&
-        isVehicleScheduledOnDate(
-          scheduleVehicle,
+      const moves: {
+        scheduledDate: string;
+        previousDate: string;
+        rescheduledDate: string;
+      }[] = [
+        {
+          scheduledDate: body.scheduledDate,
+          previousDate,
+          rescheduledDate: body.rescheduledDate,
+        },
+      ];
+      const shouldCascadeEarlierSchedule =
+        body.cascadeFuture === true &&
+        !scheduleVehicle.isRandomSchedule &&
+        !additions.some((addition) => addition.date === body.scheduledDate) &&
+        body.rescheduledDate < previousDate;
+      const shouldUpdateVehicleStartDate =
+        shouldCascadeEarlierSchedule &&
+        body.scheduledDate === vehicleRow.start_date;
+      if (shouldCascadeEarlierSchedule) {
+        const isRecurringRoot = (date: string) =>
+          !additions.some((addition) => addition.date === date) &&
+          isVehicleScheduledOnDate(
+            scheduleVehicle,
+            date,
+            [],
+            undefined,
+            cancellations,
+          );
+        const futureRootDates = new Set<string>();
+        for (const reschedule of reschedules) {
+          if (
+            reschedule.scheduledDate !== body.scheduledDate &&
+            reschedule.rescheduledDate > previousDate &&
+            isRecurringRoot(reschedule.scheduledDate)
+          ) {
+            futureRootDates.add(reschedule.scheduledDate);
+          }
+        }
+        for (
+          let date = addUtcDays(body.scheduledDate, 1);
+          scheduleHorizon &&
+          date <= scheduleHorizon.through_date;
+          date = addUtcDays(date, 1)
+        ) {
+          if (isRecurringRoot(date)) futureRootDates.add(date);
+        }
+        const futureOccurrences = [...futureRootDates]
+          .map((scheduledDate) => ({
+            scheduledDate,
+            rescheduledDate:
+              reschedules.find(
+                (reschedule) => reschedule.scheduledDate === scheduledDate,
+              )?.rescheduledDate ?? scheduledDate,
+          }))
+          .filter((occurrence) => occurrence.rescheduledDate > previousDate)
+          .sort((left, right) =>
+            left.rescheduledDate.localeCompare(right.rescheduledDate),
+          );
+        const movingRoots = new Set([
+          body.scheduledDate,
+          ...futureOccurrences.map((occurrence) => occurrence.scheduledDate),
+        ]);
+        const shiftDays = daysBetweenDates(
           body.rescheduledDate,
-          otherReschedules,
-          undefined,
-          cancellations,
-          additions,
+          previousDate,
         );
-      if (hasDateConflict) {
-        const conflictingReschedule = otherReschedules.find(
-          (reschedule) =>
-            reschedule.rescheduledDate === body.rescheduledDate &&
-            !cancellations.some(
-              (cancellation) =>
-                cancellation.scheduledDate === reschedule.scheduledDate,
-            ),
-        );
-        const conflictDescription = conflictingReschedule
-          ? `${additions.some(
-              (addition) =>
-                addition.date === conflictingReschedule.scheduledDate,
-            )
-              ? "추가 일정"
-              : "변경 일정"} ${conflictingReschedule.scheduledDate} → ${conflictingReschedule.rescheduledDate}`
-          : additions.some(
-                (addition) => addition.date === body.rescheduledDate,
+        const followingDates =
+          body.rescheduledDate === body.scheduledDate
+            ? getFollowingVehicleWashScheduleDates(
+                scheduleVehicle,
+                body.rescheduledDate,
+                futureOccurrences.length,
+                new Set([
+                  ...additions.map((addition) => addition.date),
+                  ...cancellations.map(
+                    (cancellation) => cancellation.scheduledDate,
+                  ),
+                  ...reschedules
+                    .filter(
+                      (reschedule) =>
+                        !movingRoots.has(reschedule.scheduledDate),
+                    )
+                    .map((reschedule) => reschedule.rescheduledDate),
+                  body.rescheduledDate,
+                ]),
               )
-            ? `추가 일정 ${body.rescheduledDate}`
-            : `정기 일정 ${body.rescheduledDate}`;
-        throw new ApiError(
-          409,
-          `아파트 ${vehicleRow.apartment_name}, 차량 ${formattedPlate}의 ${conflictDescription}과 충돌합니다. 변경 요청: ${body.scheduledDate} → ${body.rescheduledDate}.`,
-        );
+            : futureOccurrences.map((occurrence) =>
+                addUtcDays(occurrence.rescheduledDate, shiftDays),
+              );
+        if (followingDates.length !== futureOccurrences.length) {
+          throw new ApiError(
+            409,
+            "기존 세차 규칙에 맞는 후속 일정을 계산하지 못했습니다.",
+          );
+        }
+        futureOccurrences.forEach((occurrence, index) => {
+          moves.push({
+            scheduledDate: occurrence.scheduledDate,
+            previousDate: occurrence.rescheduledDate,
+            rescheduledDate: followingDates[index],
+          });
+        });
       }
 
-      const completedAtSource = await database
-        .prepare(
-          "SELECT date, completed_at FROM vehicle_wash_records WHERE vehicle_id = ? AND date IN (?, ?) LIMIT 1",
-        )
-        .bind(body.vehicleId, body.scheduledDate, previousDate)
-        .first<{ date: string; completed_at: string }>();
-      const postponedCompletedAtSource = await database
-        .prepare(
-          "SELECT date, updated_at FROM vehicle_wash_postponements WHERE vehicle_id = ? AND date IN (?, ?) AND status = 'postponed_completed' LIMIT 1",
-        )
-        .bind(body.vehicleId, body.scheduledDate, previousDate)
-        .first<{ date: string; updated_at: string }>();
-      if (
-        body.rescheduledDate !== body.scheduledDate &&
-        body.rescheduledDate !== previousDate
-      ) {
-        const existingRecord = await database
-          .prepare(
-            "SELECT date FROM vehicle_wash_records WHERE vehicle_id = ? AND date = ? LIMIT 1",
+      const movingRoots = new Set(
+        moves.map((move) => move.scheduledDate),
+      );
+      const allSourceDates = new Set(
+        moves.flatMap((move) => [move.scheduledDate, move.previousDate]),
+      );
+      const targetDates = new Set<string>();
+      const remainingReschedules = reschedules.filter(
+        (reschedule) => !movingRoots.has(reschedule.scheduledDate),
+      );
+      const activeRemainingReschedules = remainingReschedules.filter(
+        (reschedule) =>
+          isVehicleScheduledOnDate(
+            scheduleVehicle,
+            reschedule.scheduledDate,
+            [],
+            undefined,
+            cancellations,
+            additions,
+          ),
+      );
+      const activeRescheduleRoots = new Set(
+        activeRemainingReschedules.map((reschedule) => reschedule.scheduledDate),
+      );
+      const validationCancellations = [
+        ...cancellations,
+        ...[...movingRoots]
+          .filter(
+            (scheduledDate) =>
+              !cancellations.some(
+                (cancellation) =>
+                  cancellation.scheduledDate === scheduledDate,
+              ),
           )
-          .bind(body.vehicleId, body.rescheduledDate)
-          .first<{ date: string }>();
-        const existingPostponement = await database
-          .prepare(
-            "SELECT date FROM vehicle_wash_postponements WHERE vehicle_id = ? AND date = ? LIMIT 1",
+          .map((scheduledDate) => ({
+            vehicleId: vehicleRow.id,
+            scheduledDate,
+            canceledAt: "",
+          })),
+      ];
+      for (const move of moves) {
+        if (targetDates.has(move.rescheduledDate)) {
+          throw new ApiError(409, "후속 세차 일정 날짜가 서로 겹칩니다.");
+        }
+        targetDates.add(move.rescheduledDate);
+        if (
+          (activeRemainingReschedules.some(
+            (reschedule) =>
+              reschedule.rescheduledDate === move.rescheduledDate,
+          ) ||
+            (move.rescheduledDate !== move.previousDate &&
+              isVehicleScheduledOnDate(
+                scheduleVehicle,
+                move.rescheduledDate,
+                activeRemainingReschedules,
+                undefined,
+                validationCancellations,
+                additions,
+              )))
+        ) {
+          throw new ApiError(
+            409,
+            `아파트 ${vehicleRow.apartment_name}, 차량 ${formattedPlate}의 정기 일정 ${move.rescheduledDate}와 충돌합니다. 변경 요청: ${body.scheduledDate} → ${body.rescheduledDate}.`,
+          );
+        }
+      }
+      const inactiveRescheduleRootsToClear = new Set(
+        remainingReschedules
+          .filter(
+            (reschedule) =>
+              targetDates.has(reschedule.rescheduledDate) &&
+              !activeRescheduleRoots.has(reschedule.scheduledDate),
           )
-          .bind(body.vehicleId, body.rescheduledDate)
-          .first<{ date: string }>();
-        if (existingRecord || existingPostponement) {
+          .map((reschedule) => reschedule.scheduledDate),
+      );
+
+      const [recordRows, postponementRows, memoRows, serviceOverrideRows] =
+        await Promise.all([
+          database
+            .prepare(
+              "SELECT date, completed_at FROM vehicle_wash_records WHERE vehicle_id = ?",
+            )
+            .bind(body.vehicleId)
+            .all<{ date: string; completed_at: string }>(),
+          database
+            .prepare(
+              "SELECT date, status, updated_at FROM vehicle_wash_postponements WHERE vehicle_id = ?",
+            )
+            .bind(body.vehicleId)
+            .all<{ date: string; status: string; updated_at: string }>(),
+          database
+            .prepare(
+              "SELECT date, memo, special_note FROM vehicle_wash_memos WHERE vehicle_id = ?",
+            )
+            .bind(body.vehicleId)
+            .all<{ date: string; memo: string; special_note: string }>(),
+          database
+            .prepare(
+              "SELECT date, service FROM vehicle_wash_service_overrides WHERE vehicle_id = ?",
+            )
+            .bind(body.vehicleId)
+            .all<{ date: string; service: VehicleWashServiceOverride["service"] }>(),
+        ]);
+      for (const move of moves) {
+        if (
+          recordRows.results.some(
+            (row) =>
+              row.date === move.rescheduledDate &&
+              !allSourceDates.has(row.date),
+          ) ||
+          postponementRows.results.some(
+            (row) =>
+              row.date === move.rescheduledDate &&
+              !allSourceDates.has(row.date),
+          )
+        ) {
           throw new ApiError(409, "해당 날짜에 이미 다른 세차 기록이 있습니다.");
+        }
+        const hasMemoConflict = memoRows.results.some(
+          (row) =>
+            row.date === move.rescheduledDate &&
+            !allSourceDates.has(row.date),
+        );
+        const hasServiceOverrideConflict = serviceOverrideRows.results.some(
+          (row) =>
+            row.date === move.rescheduledDate &&
+            !allSourceDates.has(row.date),
+        );
+        if (hasMemoConflict || hasServiceOverrideConflict) {
+          throw new ApiError(
+            409,
+            "변경할 날짜에 이미 세차 정보가 있습니다. 기존 내용을 정리한 뒤 다시 변경해 주세요.",
+          );
         }
       }
 
       const updatedAt = new Date().toISOString();
-      const memoRows = await database
-        .prepare(
-          "SELECT date, memo, special_note FROM vehicle_wash_memos WHERE vehicle_id = ? AND date IN (?, ?, ?)",
-        )
-        .bind(
-          body.vehicleId,
-          body.scheduledDate,
-          previousDate,
-          body.rescheduledDate,
-        )
-        .all<{ date: string; memo: string; special_note: string }>();
-      const sourceMemoDates = new Set(
-        [body.scheduledDate, previousDate].filter(
-          (date) => date !== body.rescheduledDate,
-        ),
-      );
-      const sourceMemos = memoRows.results.filter(
-        (memo) =>
-          sourceMemoDates.has(memo.date) &&
-          (memo.memo.trim().length > 0 ||
-            memo.special_note.trim().length > 0),
-      );
-      const targetMemo = memoRows.results.find(
-        (memo) => memo.date === body.rescheduledDate,
-      );
-      if (sourceMemos.length > 0 && targetMemo) {
-        throw new ApiError(
-          409,
-          "변경할 날짜에 이미 특이 사항이 있습니다. 내용을 정리한 뒤 다시 변경해 주세요.",
-        );
-      }
-      const specialNoteToMove = [
-        ...new Set(
-          sourceMemos
-            .flatMap((memo) => [memo.memo.trim(), memo.special_note.trim()])
-            .filter(Boolean),
-        ),
-      ]
-        .join("\n")
-        .trim();
-      if (specialNoteToMove.length > 10001) {
-        throw new ApiError(
-          409,
-          "기존 날짜의 특이 사항을 변경할 날짜로 옮길 수 없습니다. 내용을 정리한 뒤 다시 변경해 주세요.",
-        );
-      }
-      const serviceOverrideRows = await database
-        .prepare(
-          "SELECT date, service FROM vehicle_wash_service_overrides WHERE vehicle_id = ? AND date IN (?, ?, ?)",
-        )
-        .bind(
-          body.vehicleId,
-          body.scheduledDate,
-          previousDate,
-          body.rescheduledDate,
-        )
-        .all<Pick<VehicleWashServiceOverrideRow, "date" | "service">>();
-      const sourceServiceOverrideDates = new Set(
-        [body.scheduledDate, previousDate].filter(
-          (date) => date !== body.rescheduledDate,
-        ),
-      );
-      const sourceServiceOverrides = serviceOverrideRows.results.filter(
-        (override) => sourceServiceOverrideDates.has(override.date),
-      );
-      const targetServiceOverride = serviceOverrideRows.results.find(
-        (override) => override.date === body.rescheduledDate,
-      );
-      if (sourceServiceOverrides.length > 0 && targetServiceOverride) {
-        throw new ApiError(
-          409,
-          "변경할 날짜에 이미 세차 종류가 지정되어 있습니다. 해당 날짜의 세차 종류를 정리한 뒤 다시 변경해 주세요.",
-        );
-      }
-      const serviceOverrideToMove =
-        sourceServiceOverrides.find(
-          (override) => override.date === previousDate,
-        ) ?? sourceServiceOverrides[0];
-
       const statements = [
-        database
-          .prepare(
-            "DELETE FROM vehicle_wash_records WHERE vehicle_id = ? AND date IN (?, ?)",
-          )
-          .bind(body.vehicleId, body.scheduledDate, previousDate),
-        database
-          .prepare(
-            "DELETE FROM vehicle_wash_postponements WHERE vehicle_id = ? AND date IN (?, ?)",
-          )
-          .bind(body.vehicleId, body.scheduledDate, previousDate),
-        body.rescheduledDate === body.scheduledDate
-          ? database
-              .prepare(
-                "DELETE FROM vehicle_wash_reschedules WHERE vehicle_id = ? AND scheduled_date = ?",
-              )
-              .bind(body.vehicleId, body.scheduledDate)
-          : database
-              .prepare(
-                "INSERT INTO vehicle_wash_reschedules (vehicle_id, scheduled_date, rescheduled_date, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(vehicle_id, scheduled_date) DO UPDATE SET rescheduled_date = excluded.rescheduled_date, updated_at = excluded.updated_at",
-              )
-              .bind(
-                body.vehicleId,
-                body.scheduledDate,
-                body.rescheduledDate,
-                updatedAt,
-              ),
+        ...[...movingRoots].map((date) =>
+          database
+            .prepare(
+              "DELETE FROM vehicle_wash_reschedules WHERE vehicle_id = ? AND scheduled_date = ?",
+            )
+            .bind(body.vehicleId, date),
+        ),
+        ...[...inactiveRescheduleRootsToClear].map((date) =>
+          database
+            .prepare(
+              "DELETE FROM vehicle_wash_reschedules WHERE vehicle_id = ? AND scheduled_date = ?",
+            )
+            .bind(body.vehicleId, date),
+        ),
+        ...[...allSourceDates].flatMap((date) => [
+          database
+            .prepare(
+              "DELETE FROM vehicle_wash_records WHERE vehicle_id = ? AND date = ?",
+            )
+            .bind(body.vehicleId, date),
+          database
+            .prepare(
+              "DELETE FROM vehicle_wash_postponements WHERE vehicle_id = ? AND date = ?",
+            )
+            .bind(body.vehicleId, date),
+          database
+            .prepare(
+              "DELETE FROM vehicle_wash_memos WHERE vehicle_id = ? AND date = ?",
+            )
+            .bind(body.vehicleId, date),
+          database
+            .prepare(
+              "DELETE FROM vehicle_wash_service_overrides WHERE vehicle_id = ? AND date = ?",
+            )
+            .bind(body.vehicleId, date),
+        ]),
       ];
       if (isSourceDateCanceled) {
         statements.push(
@@ -3343,86 +3656,216 @@ async function handleApiRequest(
             .bind(body.vehicleId, body.scheduledDate),
         );
       }
-      if (completedAtSource) {
-        statements.push(
-          database
-            .prepare(
-              "INSERT INTO vehicle_wash_records (vehicle_id, date, completed_at) VALUES (?, ?, ?)",
-            )
-            .bind(
-              body.vehicleId,
-              body.rescheduledDate,
-              completedAtSource.completed_at,
-            ),
-        );
-      }
-      if (postponedCompletedAtSource) {
-        statements.push(
-          database
-            .prepare(
-              "INSERT INTO vehicle_wash_postponements (vehicle_id, date, status, memo, updated_at) VALUES (?, ?, 'postponed_completed', '', ?)",
-            )
-            .bind(
-              body.vehicleId,
-              body.rescheduledDate,
-              updatedAt,
-            ),
-        );
-      }
-      if (sourceMemos.length > 0) {
-        statements.push(
-          ...[...new Set(sourceMemos.map((memo) => memo.date))].map((date) =>
+      for (const move of moves) {
+        if (move.rescheduledDate !== move.scheduledDate) {
+          statements.push(
             database
               .prepare(
-                "DELETE FROM vehicle_wash_memos WHERE vehicle_id = ? AND date = ?",
+                "INSERT INTO vehicle_wash_reschedules (vehicle_id, scheduled_date, rescheduled_date, updated_at) VALUES (?, ?, ?, ?)",
               )
-              .bind(body.vehicleId, date),
-          ),
-          database
-            .prepare(
-              "INSERT INTO vehicle_wash_memos (vehicle_id, date, memo, special_note, updated_at) VALUES (?, ?, '', ?, ?)",
-            )
-            .bind(
-              body.vehicleId,
-              body.rescheduledDate,
-              specialNoteToMove,
-              updatedAt,
-            ),
-        );
-      }
-      if (serviceOverrideToMove) {
-        statements.push(
-          ...[
-              ...new Set(
-                sourceServiceOverrides.map((override) => override.date),
+              .bind(
+                body.vehicleId,
+                move.scheduledDate,
+                move.rescheduledDate,
+                updatedAt,
               ),
-          ].map((date) =>
-              database
-                .prepare(
-                  "DELETE FROM vehicle_wash_service_overrides WHERE vehicle_id = ? AND date = ?",
-                )
-                .bind(body.vehicleId, date),
+          );
+        }
+        const moveSourceDates = new Set([
+          move.scheduledDate,
+          move.previousDate,
+        ]);
+        const completedRecord = recordRows.results.find((row) =>
+          moveSourceDates.has(row.date),
+        );
+        if (completedRecord) {
+          statements.push(
+            database
+              .prepare(
+                "INSERT INTO vehicle_wash_records (vehicle_id, date, completed_at) VALUES (?, ?, ?)",
+              )
+              .bind(
+                body.vehicleId,
+                move.rescheduledDate,
+                completedRecord.completed_at,
+              ),
+          );
+        }
+        const completedPostponement = postponementRows.results.find(
+          (row) =>
+            moveSourceDates.has(row.date) &&
+            row.status === "postponed_completed",
+        );
+        if (completedPostponement) {
+          statements.push(
+            database
+              .prepare(
+                "INSERT INTO vehicle_wash_postponements (vehicle_id, date, status, memo, updated_at) VALUES (?, ?, 'postponed_completed', '', ?)",
+              )
+              .bind(body.vehicleId, move.rescheduledDate, updatedAt),
+          );
+        }
+        const sourceMemos = memoRows.results.filter(
+          (memo) =>
+            moveSourceDates.has(memo.date) &&
+            (memo.memo.trim().length > 0 ||
+              memo.special_note.trim().length > 0),
+        );
+        const memoText = [
+          ...new Set(
+            sourceMemos
+              .flatMap((memo) => [
+                memo.memo.trim(),
+                memo.special_note.trim(),
+              ])
+              .filter(Boolean),
           ),
+        ]
+          .join("\n")
+          .trim();
+        if (memoText) {
+          if (memoText.length > 10001) {
+            throw new ApiError(
+              409,
+              "기존 날짜의 특이 사항을 변경할 날짜로 옮길 수 없습니다. 내용을 정리한 뒤 다시 변경해 주세요.",
+            );
+          }
+          statements.push(
+            database
+              .prepare(
+                "INSERT INTO vehicle_wash_memos (vehicle_id, date, memo, special_note, updated_at) VALUES (?, ?, '', ?, ?)",
+              )
+              .bind(body.vehicleId, move.rescheduledDate, memoText, updatedAt),
+          );
+        }
+        const serviceOverride =
+          serviceOverrideRows.results.find(
+            (override) => override.date === move.previousDate,
+          ) ??
+          serviceOverrideRows.results.find(
+            (override) => override.date === move.scheduledDate,
+          );
+        if (serviceOverride) {
+          statements.push(
+            database
+              .prepare(
+                "INSERT INTO vehicle_wash_service_overrides (vehicle_id, date, service, updated_at) VALUES (?, ?, ?, ?)",
+              )
+              .bind(
+                body.vehicleId,
+                move.rescheduledDate,
+                serviceOverride.service,
+                updatedAt,
+              ),
+          );
+        }
+      }
+      const vehicleStartDate = shouldUpdateVehicleStartDate
+        ? body.rescheduledDate
+        : vehicleRow.start_date;
+      if (shouldUpdateVehicleStartDate) {
+        statements.push(
           database
-            .prepare(
-              "INSERT INTO vehicle_wash_service_overrides (vehicle_id, date, service, updated_at) VALUES (?, ?, ?, ?)",
-            )
-            .bind(
-              body.vehicleId,
-              body.rescheduledDate,
-              serviceOverrideToMove.service,
-              updatedAt,
-            ),
+            .prepare("UPDATE vehicles SET start_date = ? WHERE id = ?")
+            .bind(vehicleStartDate, body.vehicleId),
         );
       }
       await database.batch(statements);
 
-      return jsonResponse({
-        vehicleId: body.vehicleId,
-        scheduledDate: body.scheduledDate,
-        rescheduledDate: body.rescheduledDate,
-        updatedAt,
-      } satisfies VehicleWashReschedule);
+      const [
+        updatedRecordRows,
+        updatedPostponementRows,
+        updatedMemoRows,
+        updatedRescheduleRows,
+        updatedCancellationRows,
+        updatedServiceOverrideRows,
+      ] = await Promise.all([
+        database
+          .prepare(
+            "SELECT vehicle_id, date, completed_at FROM vehicle_wash_records WHERE vehicle_id = ?",
+          )
+          .bind(body.vehicleId)
+          .all<VehicleWashRecordRow>(),
+        database
+          .prepare(
+            "SELECT vehicle_id, date, status, updated_at FROM vehicle_wash_postponements WHERE vehicle_id = ?",
+          )
+          .bind(body.vehicleId)
+          .all<VehiclePostponementRow>(),
+        database
+          .prepare(
+            "SELECT vehicle_id, date, memo, special_note, updated_at FROM vehicle_wash_memos WHERE vehicle_id = ?",
+          )
+          .bind(body.vehicleId)
+          .all<VehicleWashMemoRow>(),
+        database
+          .prepare(
+            "SELECT vehicle_id, scheduled_date, rescheduled_date, updated_at FROM vehicle_wash_reschedules WHERE vehicle_id = ?",
+          )
+          .bind(body.vehicleId)
+          .all<VehicleWashRescheduleRow>(),
+        database
+          .prepare(
+            "SELECT vehicle_id, scheduled_date, canceled_at FROM vehicle_wash_cancellations WHERE vehicle_id = ?",
+          )
+          .bind(body.vehicleId)
+          .all<VehicleWashCancellationRow>(),
+        database
+          .prepare(
+            "SELECT vehicle_id, date, service, updated_at FROM vehicle_wash_service_overrides WHERE vehicle_id = ?",
+          )
+          .bind(body.vehicleId)
+          .all<VehicleWashServiceOverrideRow>(),
+      ]);
+      const result: VehicleWashRescheduleResult = {
+        vehicleStartDate,
+        reschedule: {
+          vehicleId: body.vehicleId,
+          scheduledDate: body.scheduledDate,
+          rescheduledDate: body.rescheduledDate,
+          updatedAt,
+        },
+        vehicleWashRecords: updatedRecordRows.results.map((row) => ({
+          vehicleId: row.vehicle_id,
+          date: row.date,
+          completedAt: row.completed_at,
+        })),
+        vehiclePostponements: updatedPostponementRows.results.map((row) => ({
+          vehicleId: row.vehicle_id,
+          date: row.date,
+          status: row.status,
+          updatedAt: row.updated_at,
+        })),
+        vehicleWashMemos: updatedMemoRows.results.map((row) => ({
+          vehicleId: row.vehicle_id,
+          date: row.date,
+          memo: row.memo,
+          specialNote: row.special_note,
+          updatedAt: row.updated_at,
+        })),
+        vehicleWashReschedules: updatedRescheduleRows.results.map((row) => ({
+          vehicleId: row.vehicle_id,
+          scheduledDate: row.scheduled_date,
+          rescheduledDate: row.rescheduled_date,
+          updatedAt: row.updated_at,
+        })),
+        vehicleWashCancellations: updatedCancellationRows.results.map(
+          (row) => ({
+            vehicleId: row.vehicle_id,
+            scheduledDate: row.scheduled_date,
+            canceledAt: row.canceled_at,
+          }),
+        ),
+        vehicleWashServiceOverrides: updatedServiceOverrideRows.results.map(
+          (row) => ({
+            vehicleId: row.vehicle_id,
+            date: row.date,
+            service: row.service,
+            updatedAt: row.updated_at,
+          }),
+        ),
+      };
+      return jsonResponse(result);
     }
 
     if (path === "/api/vehicle-washes" && request.method === "PUT") {

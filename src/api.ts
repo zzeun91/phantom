@@ -5,7 +5,6 @@ import type {
   Vehicle,
   VehicleScheduleBackupOverwrite,
   VehicleScheduleHorizon,
-  VehicleWashReschedule,
   VehicleWashStatus,
   VehicleWashStatusResult,
   VehicleWashMemo,
@@ -14,6 +13,8 @@ import type {
   VehicleWashCancellation,
   VehicleWashRecord,
   VehicleWashPostponementResult,
+  VehicleWashReschedule,
+  VehicleWashRescheduleResult,
   VehiclePostponementStatus,
   WashLog,
 } from "./domain";
@@ -195,10 +196,11 @@ export function setVehicleWashReschedule(
   vehicleId: string,
   scheduledDate: string,
   rescheduledDate: string,
-): Promise<VehicleWashReschedule> {
+  cascadeFuture = false,
+): Promise<VehicleWashRescheduleResult> {
   return request("/api/vehicle-wash-reschedules", {
     method: "PUT",
-    body: jsonBody({ vehicleId, scheduledDate, rescheduledDate }),
+    body: jsonBody({ vehicleId, scheduledDate, rescheduledDate, cascadeFuture }),
   });
 }
 
@@ -244,7 +246,11 @@ export function addVehicleWashSchedule(
 
 export function extendVehicleSchedulePeriod(
   vehicleId: string,
-): Promise<VehicleScheduleHorizon> {
+): Promise<{
+  horizon: VehicleScheduleHorizon;
+  vehicleWashCancellations: VehicleWashCancellation[];
+  vehicleWashReschedules: VehicleWashReschedule[];
+}> {
   return request("/api/vehicle-schedule-horizons/extend", {
     method: "POST",
     body: jsonBody({ vehicleId }),
