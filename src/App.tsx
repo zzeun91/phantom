@@ -104,6 +104,35 @@ function localDateString(date: Date) {
   return `${year}-${month}-${day}`;
 }
 
+const MANAGEMENT_PERIOD_ERROR_READS_KEY =
+  "phantom.management-period-error-reads";
+
+function loadManagementPeriodErrorReads() {
+  try {
+    const stored = window.localStorage.getItem(
+      MANAGEMENT_PERIOD_ERROR_READS_KEY,
+    );
+    if (!stored) return { keys: new Set<string>(), error: "" };
+
+    const parsed: unknown = JSON.parse(stored);
+    if (
+      !Array.isArray(parsed) ||
+      parsed.some((key) => typeof key !== "string")
+    ) {
+      throw new Error("관리 주기 경고 읽음 상태가 올바르지 않습니다.");
+    }
+    return { keys: new Set(parsed), error: "" };
+  } catch (error) {
+    return {
+      keys: new Set<string>(),
+      error: errorMessage(
+        error,
+        "관리 주기 경고 읽음 상태를 불러오지 못했습니다.",
+      ),
+    };
+  }
+}
+
 function effectiveVehicleScheduleHorizon(
   vehicle: Vehicle,
   horizon: VehicleScheduleHorizon | undefined,
@@ -146,6 +175,30 @@ function defaultScheduleDateRange(dateKey: string) {
     startDate: shiftDateByMonths(dateKey, -2),
     endDate: shiftDateByMonths(dateKey, 2),
   };
+}
+
+function defaultVehicleScheduleDateRange(firstWashDate: string) {
+  return {
+    startDate: firstWashDate,
+    endDate: shiftDateByMonths(localDateString(new Date()), 2),
+  };
+}
+
+function dateAtDayOfMonth(dateKey: string, day: number) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return dateKey;
+  const year = Number(dateKey.slice(0, 4));
+  const month = Number(dateKey.slice(5, 7)) - 1;
+  if (
+    !Number.isInteger(day) ||
+    day < 1 ||
+    day > 31 ||
+    !Number.isInteger(year) ||
+    !Number.isInteger(month)
+  ) {
+    return dateKey;
+  }
+  const lastDayOfMonth = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  return `${dateKey.slice(0, 7)}-${String(Math.min(day, lastDayOfMonth)).padStart(2, "0")}`;
 }
 
 function currentMonthString(date: Date) {
@@ -611,6 +664,7 @@ const initialForm = {
   washFrequency: "" as WashFrequency | "",
   isRandomSchedule: false,
   weekdays: [] as string[],
+  monthlyDay: "" as number | "",
   startDate: "",
   service: "standard" as Service | "",
   interiorWashesPerPeriod: "" as InteriorWashesPerPeriod | "",
@@ -752,6 +806,12 @@ function isVehicleBackupEntry(value: unknown): value is Vehicle {
     typeof vehicle.washFrequency === "string" &&
     (vehicle.isRandomSchedule === undefined ||
       typeof vehicle.isRandomSchedule === "boolean") &&
+    (vehicle.monthlyDay === undefined ||
+      vehicle.monthlyDay === null ||
+      (typeof vehicle.monthlyDay === "number" &&
+        Number.isInteger(vehicle.monthlyDay) &&
+        vehicle.monthlyDay >= 1 &&
+        vehicle.monthlyDay <= 31)) &&
     typeof vehicle.service === "string"
   );
 }
@@ -940,6 +1000,9 @@ export default function Home() {
     "success" | "error"
   >("success");
   const backupInputRef = useRef<HTMLInputElement>(null);
+  const backupScheduleConflictResolverRef = useRef<
+    ((resolution: "overwrite" | "keep") => void) | null
+  >(null);
   const lastAlertedVehiclePlateConflictRef = useRef<string | null>(null);
   const [registrationError, setRegistrationError] = useState("");
   const [registrationValidationError, setRegistrationValidationError] =
@@ -1180,7 +1243,7 @@ export default function Home() {
     }
     const backup = {
       format: VEHICLE_BACKUP_FORMAT,
-      version: 6,
+      version: 7,
       exportedAt: new Date().toISOString(),
       vehicles,
       vehicleWashRecords,
@@ -1240,7 +1303,8 @@ export default function Home() {
           backup.version !== 3 &&
           backup.version !== 4 &&
           backup.version !== 5 &&
-          backup.version !== 6) ||
+          backup.version !== 6 &&
+          backup.version !== 7) ||
         !isArrayOf(backup.vehicles, isVehicleBackupEntry) ||
         backup.vehicles.length === 0 ||
         backup.vehicles.length > 1000
@@ -1249,7 +1313,14 @@ export default function Home() {
           "지원하는 Phantom 백업 파일이 아니거나 차량 정보가 없습니다.",
         );
       }
-      const backupVehicles = backup.vehicles;
+      const backupVehicles = backup.vehicles.map((vehicle) => ({
+        ...vehicle,
+        monthlyDay:
+          vehicle.monthlyDay ??
+          (vehicle.washFrequency === "monthly"
+            ? Number(vehicle.startDate.slice(8, 10))
+            : null),
+      }));
       let backupWashRecords: VehicleWashRecord[] = [];
       let backupPostponements: VehiclePostponementRecord[] = [];
       let backupMemos: VehicleWashMemo[] = [];
@@ -1263,7 +1334,8 @@ export default function Home() {
         backup.version === 3 ||
         backup.version === 4 ||
         backup.version === 5 ||
-        backup.version === 6
+        backup.version === 6 ||
+        backup.version === 7
       ) {
         if (
           !isArrayOf(backup.vehicleWashRecords, isVehicleWashRecordBackupEntry) ||
@@ -1299,7 +1371,8 @@ export default function Home() {
           backup.version === 3 ||
           backup.version === 4 ||
           backup.version === 5 ||
-          backup.version === 6
+          backup.version === 6 ||
+          backup.version === 7
         ) {
           const cancellationEntries = backup.vehicleWashCancellations;
           if (
@@ -1315,7 +1388,8 @@ export default function Home() {
         if (
           backup.version === 4 ||
           backup.version === 5 ||
-          backup.version === 6
+          backup.version === 6 ||
+          backup.version === 7
         ) {
           const additionEntries = backup.vehicleWashAdditions;
           if (!isArrayOf(additionEntries, isVehicleWashAdditionBackupEntry)) {
@@ -1323,7 +1397,11 @@ export default function Home() {
           }
           backupAdditions = additionEntries;
         }
-        if (backup.version === 5 || backup.version === 6) {
+        if (
+          backup.version === 5 ||
+          backup.version === 6 ||
+          backup.version === 7
+        ) {
           const serviceOverrideEntries = backup.vehicleWashServiceOverrides;
           if (
             !isArrayOf(
@@ -1420,12 +1498,16 @@ export default function Home() {
         backupAdditions.length +
         backupServiceOverrides.length +
         backupHorizons.length;
-      const actionCount =
+      let actionCount =
         orderedVehicles.length +
         orderedVehicles.filter(
           (vehicle) => !existingIds.has(vehicle.id) && !vehicle.isActive,
         ).length +
         scheduleEntryCount;
+      const keptVehicleScheduleIds = new Set<string>();
+      const overwrittenVehicleScheduleIds = new Set<string>();
+      let keptVehicleScheduleCount = 0;
+      let keptRescheduleConflictCount = 0;
       if (
         !window.confirm(
           `백업의 차량 ${backupVehicles.length}대와 세차 일정 정보 ${scheduleEntryCount}건을 병합합니다.\n새 차량 ${createCount}대 추가, 같은 ID 차량 ${updateCount}대 갱신. 백업에 없는 차량과 일정 정보는 유지됩니다. 계속할까요?`,
@@ -1445,6 +1527,34 @@ export default function Home() {
         progressCount += 1;
         appliedCount += 1;
         currentBackupAction = "";
+      }
+
+      async function resolveBackupScheduleConflict(
+        conflict: NonNullable<typeof backupScheduleConflict>,
+      ) {
+        actionCount += 1;
+        setBackupScheduleConflict(conflict);
+        const resolution = await new Promise<"overwrite" | "keep">(
+          (resolve) => {
+            backupScheduleConflictResolverRef.current = resolve;
+          },
+        );
+        backupScheduleConflictResolverRef.current = null;
+        if (resolution === "overwrite") {
+          setIsOverwritingBackupSchedule(true);
+          try {
+            await applyBackupAction(
+              "백업 일정으로 충돌 데이터 덮어쓰기",
+              () => api.overwriteVehicleScheduleFromBackup(conflict.overwrite),
+            );
+          } finally {
+            setIsOverwritingBackupSchedule(false);
+          }
+        } else {
+          progressCount += 1;
+        }
+        setBackupScheduleConflict(null);
+        return resolution;
       }
 
       for (const [index, vehicle] of orderedVehicles.entries()) {
@@ -1550,16 +1660,20 @@ export default function Home() {
             (date) => !backupScheduleDateSet.has(date),
           );
           if (backupOnlyDates.length || currentOnlyDates.length) {
-            setBackupScheduleConflict({
+            const resolution = await resolveBackupScheduleConflict({
               vehicle: backupVehicle,
               overwrite: createScheduleOverwrite(backupVehicle, horizon),
               backupOnlyDates,
               currentOnlyDates,
               sharedDateCount: backupScheduleDates.length - backupOnlyDates.length,
             });
-            throw new Error(
-              `${formatVehiclePlate(backupVehicle.plate)} 차량의 겹치는 기간 내 실제 세차 일정이 백업과 현재 데이터에서 다릅니다. 왼쪽/오른쪽 비교를 확인해 주세요.`,
-            );
+            if (resolution === "overwrite") {
+              overwrittenVehicleScheduleIds.add(horizon.vehicleId);
+            } else {
+              keptVehicleScheduleIds.add(horizon.vehicleId);
+              keptVehicleScheduleCount += 1;
+            }
+            continue;
           }
         }
         if (currentHorizon.throughDate >= horizon.throughDate) continue;
@@ -1574,6 +1688,12 @@ export default function Home() {
       }
 
       for (const [index, cancellation] of backupCancellations.entries()) {
+        if (
+          keptVehicleScheduleIds.has(cancellation.vehicleId) ||
+          overwrittenVehicleScheduleIds.has(cancellation.vehicleId)
+        ) {
+          continue;
+        }
         await applyBackupAction(
           `삭제 일정 복원 중 (${index + 1}/${backupCancellations.length})`,
           () =>
@@ -1586,6 +1706,12 @@ export default function Home() {
       }
 
       for (const [index, addition] of backupAdditions.entries()) {
+        if (
+          keptVehicleScheduleIds.has(addition.vehicleId) ||
+          overwrittenVehicleScheduleIds.has(addition.vehicleId)
+        ) {
+          continue;
+        }
         if (
           restoredState.vehicleWashAdditions.some(
             (item) =>
@@ -1602,6 +1728,12 @@ export default function Home() {
       }
 
       for (const [index, reschedule] of backupReschedules.entries()) {
+        if (
+          keptVehicleScheduleIds.has(reschedule.vehicleId) ||
+          overwrittenVehicleScheduleIds.has(reschedule.vehicleId)
+        ) {
+          continue;
+        }
         const currentReschedule = restoredState.vehicleWashReschedules.find(
           (item) =>
             item.vehicleId === reschedule.vehicleId &&
@@ -1659,11 +1791,14 @@ export default function Home() {
           const conflictingAddition = effectiveAdditions.some(
             (addition) => addition.date === reschedule.rescheduledDate,
           );
-          const throughDate =
+          let throughDate =
             currentHorizon &&
             currentHorizon.throughDate > backupHorizon.throughDate
               ? currentHorizon.throughDate
               : backupHorizon.throughDate;
+          if (reschedule.rescheduledDate > throughDate) {
+            throughDate = reschedule.rescheduledDate;
+          }
           const sourceScheduleDateExists =
             reschedule.scheduledDate <= throughDate &&
             getVehicleScheduleDates(
@@ -1705,21 +1840,16 @@ export default function Home() {
           ) {
             const originalCurrentVehicle =
               currentVehiclesById.get(reschedule.vehicleId) ?? currentVehicle;
-            const comparisonThroughDate =
-              currentHorizon &&
-              currentHorizon.throughDate < backupHorizon.throughDate
-                ? currentHorizon.throughDate
-                : backupHorizon.throughDate;
             const currentActualScheduleDates = getVehicleScheduleDates(
               originalCurrentVehicle,
-              comparisonThroughDate,
+              throughDate,
               restoredState.vehicleWashReschedules,
               restoredState.vehicleWashCancellations,
               restoredState.vehicleWashAdditions,
             );
             const backupActualScheduleDates = getVehicleScheduleDates(
               backupVehicle,
-              comparisonThroughDate,
+              throughDate,
               backupReschedules,
               backupCancellations,
               backupAdditions,
@@ -1739,9 +1869,7 @@ export default function Home() {
               : conflictingAddition
                 ? `추가 일정 ${reschedule.rescheduledDate}`
                 : `정기 일정 ${reschedule.rescheduledDate}`;
-            const apartmentAndPlate =
-              `${backupVehicle.apartmentName}, 차량 ${formatVehiclePlate(backupVehicle.plate)}`;
-            setBackupScheduleConflict({
+            const resolution = await resolveBackupScheduleConflict({
               vehicle: backupVehicle,
               overwrite: createScheduleOverwrite(backupVehicle, backupHorizon),
               backupOnlyDates: [],
@@ -1752,23 +1880,65 @@ export default function Home() {
                 currentDescription,
               },
             });
-            currentBackupAction = actionLabel;
-            throw new Error(
-              `${apartmentAndPlate}의 백업 변경 일정 ${reschedule.scheduledDate} → ${reschedule.rescheduledDate}가 현재 ${currentDescription}과 충돌합니다. 왼쪽/오른쪽 비교를 확인해 주세요.`,
-            );
+            if (resolution === "overwrite") {
+              overwrittenVehicleScheduleIds.add(reschedule.vehicleId);
+            } else {
+              keptRescheduleConflictCount += 1;
+            }
+            continue;
           }
         }
-        await applyBackupAction(
-          actionLabel,
-          () =>
-            api.setVehicleWashReschedule(
-              reschedule.vehicleId,
-              reschedule.scheduledDate,
-              reschedule.rescheduledDate,
+        try {
+          await applyBackupAction(
+            actionLabel,
+            () =>
+              api.setVehicleWashReschedule(
+                reschedule.vehicleId,
+                reschedule.scheduledDate,
+                reschedule.rescheduledDate,
+              ),
+          );
+        } catch (error) {
+          if (
+            !(error instanceof Error) ||
+            !error.message.includes("과 충돌합니다. 변경 요청:")
+          ) {
+            throw error;
+          }
+          const conflictVehicle = backupVehicle ?? currentVehicle;
+          const conflictHorizon = backupHorizon ?? currentHorizon;
+          if (!conflictVehicle || !conflictHorizon) {
+            throw error;
+          }
+          currentBackupAction = "";
+          const resolution = await resolveBackupScheduleConflict({
+            vehicle: conflictVehicle,
+            overwrite: createScheduleOverwrite(
+              conflictVehicle,
+              conflictHorizon,
             ),
-        );
+            backupOnlyDates: [],
+            currentOnlyDates: [],
+            sharedDateCount: 0,
+            rescheduleConflict: {
+              backupReschedule: reschedule,
+              currentDescription: error.message,
+            },
+          });
+          if (resolution === "overwrite") {
+            overwrittenVehicleScheduleIds.add(reschedule.vehicleId);
+          } else {
+            keptRescheduleConflictCount += 1;
+          }
+        }
       }
       for (const [index, record] of backupWashRecords.entries()) {
+        if (
+          keptVehicleScheduleIds.has(record.vehicleId) ||
+          overwrittenVehicleScheduleIds.has(record.vehicleId)
+        ) {
+          continue;
+        }
         await applyBackupAction(
           `완료 기록 복원 중 (${index + 1}/${backupWashRecords.length})`,
           () =>
@@ -1780,6 +1950,12 @@ export default function Home() {
         );
       }
       for (const [index, record] of backupPostponements.entries()) {
+        if (
+          keptVehicleScheduleIds.has(record.vehicleId) ||
+          overwrittenVehicleScheduleIds.has(record.vehicleId)
+        ) {
+          continue;
+        }
         await applyBackupAction(
           `연기 상태 복원 중 (${index + 1}/${backupPostponements.length})`,
           () =>
@@ -1791,6 +1967,12 @@ export default function Home() {
         );
       }
       for (const [index, memo] of backupMemos.entries()) {
+        if (
+          keptVehicleScheduleIds.has(memo.vehicleId) ||
+          overwrittenVehicleScheduleIds.has(memo.vehicleId)
+        ) {
+          continue;
+        }
         await applyBackupAction(
           `특이 사항 복원 중 (${index + 1}/${backupMemos.length})`,
           () =>
@@ -1802,6 +1984,12 @@ export default function Home() {
         );
       }
       for (const [index, override] of backupServiceOverrides.entries()) {
+        if (
+          keptVehicleScheduleIds.has(override.vehicleId) ||
+          overwrittenVehicleScheduleIds.has(override.vehicleId)
+        ) {
+          continue;
+        }
         const currentOverride = restoredState.vehicleWashServiceOverrides.find(
           (item) =>
             item.vehicleId === override.vehicleId && item.date === override.date,
@@ -1819,11 +2007,17 @@ export default function Home() {
       }
 
       await refreshData();
+      const keptConflictNotice =
+        keptVehicleScheduleCount || keptRescheduleConflictCount
+          ? ` 기존 일정 유지: 차량 ${keptVehicleScheduleCount}대, 변경 충돌 ${keptRescheduleConflictCount}건.`
+          : "";
       setBackupNotice(
-        `백업을 적용했습니다. 차량 ${createCount}대 추가, ${updateCount}대 갱신, 세차 일정 정보 ${scheduleEntryCount}건 병합했습니다.`,
+        `백업을 적용했습니다. 차량 ${createCount}대 추가, ${updateCount}대 갱신, 세차 일정 정보 ${scheduleEntryCount}건 병합했습니다.${keptConflictNotice}`,
       );
       setBackupNoticeType("success");
     } catch (error) {
+      backupScheduleConflictResolverRef.current = null;
+      setBackupScheduleConflict(null);
       if (appliedCount > 0) {
         await refreshData();
       }
@@ -1836,10 +2030,11 @@ export default function Home() {
       setBackupNoticeType("error");
     } finally {
       setIsImportingBackup(false);
+      setIsOverwritingBackupSchedule(false);
     }
   }
 
-  async function handleOverwriteBackupSchedule() {
+  function handleOverwriteBackupSchedule() {
     if (!backupScheduleConflict || isOverwritingBackupSchedule) return;
     const plate = formatVehiclePlate(backupScheduleConflict.vehicle.plate);
     if (
@@ -1849,26 +2044,12 @@ export default function Home() {
     ) {
       return;
     }
-    setIsOverwritingBackupSchedule(true);
-    setBackupNotice("");
-    try {
-      await api.overwriteVehicleScheduleFromBackup(
-        backupScheduleConflict.overwrite,
-      );
-      setBackupScheduleConflict(null);
-      setBackupNotice(
-        `${plate} 차량의 세차 일정 데이터를 백업 기준으로 덮어썼습니다. 나머지 백업 항목을 적용하려면 백업 가져오기를 다시 실행해 주세요.`,
-      );
-      setBackupNoticeType("success");
-      await refreshData();
-    } catch (error) {
-      setBackupNotice(
-        errorMessage(error, `${plate} 차량의 세차 일정을 덮어쓰지 못했습니다.`),
-      );
-      setBackupNoticeType("error");
-    } finally {
-      setIsOverwritingBackupSchedule(false);
-    }
+    backupScheduleConflictResolverRef.current?.("overwrite");
+  }
+
+  function handleKeepCurrentBackupSchedule() {
+    if (!backupScheduleConflict || isOverwritingBackupSchedule) return;
+    backupScheduleConflictResolverRef.current?.("keep");
   }
 
   useEffect(() => {
@@ -1999,6 +2180,27 @@ export default function Home() {
   }, [pendingVehicleRegistration?.linkedVehicleId, vehicles]);
 
   const nextWash = useMemo(() => {
+    if (
+      form.washFrequency === "monthly" &&
+      form.startDate &&
+      typeof form.monthlyDay === "number"
+    ) {
+      const today = localDateString(new Date());
+      let nextDate = adjustMonthlyWashDate(
+        dateAtDayOfMonth(today, form.monthlyDay),
+      );
+      if (nextDate <= today) {
+        nextDate = adjustMonthlyWashDate(
+          dateAtDayOfMonth(shiftDateByMonths(today, 1), form.monthlyDay),
+        );
+      }
+      const firstDate = adjustMonthlyWashDate(
+        dateAtDayOfMonth(form.startDate, form.monthlyDay),
+      );
+      if (nextDate < firstDate) nextDate = firstDate;
+      const [year, month, day] = nextDate.split("-").map(Number);
+      return new Date(year, month - 1, day);
+    }
     if (!form.weekdays.length) return null;
     const today = new Date();
     today.setHours(0, 0, 0, 0);
@@ -2013,7 +2215,7 @@ export default function Home() {
       })
       .sort((a, b) => a.getTime() - b.getTime())[0];
     return candidates ?? null;
-  }, [form.weekdays]);
+  }, [form.monthlyDay, form.startDate, form.washFrequency, form.weekdays]);
 
   function toggleWeekday(day: string) {
     setForm((current) => ({
@@ -2075,6 +2277,11 @@ export default function Home() {
       washFrequency: vehicle.washFrequency,
       isRandomSchedule: vehicle.isRandomSchedule === true,
       weekdays: [...vehicle.weekdays],
+      monthlyDay:
+        vehicle.monthlyDay ??
+        (vehicle.washFrequency === "monthly"
+          ? Number(vehicle.startDate.slice(8, 10))
+          : ""),
       startDate: vehicle.startDate,
       service: vehicle.service,
       interiorWashesPerPeriod: vehicle.interiorWashesPerPeriod ?? "",
@@ -2265,8 +2472,23 @@ export default function Home() {
       );
       return;
     }
-    if (!form.isRandomSchedule && !form.weekdays.length) {
+    if (
+      !form.isRandomSchedule &&
+      washFrequency !== "monthly" &&
+      !form.weekdays.length
+    ) {
       showRegistrationValidationError("세차 요일을 하나 이상 선택해 주세요.");
+      return;
+    }
+    if (
+      !form.isRandomSchedule &&
+      washFrequency === "monthly" &&
+      (typeof form.monthlyDay !== "number" ||
+        !Number.isInteger(form.monthlyDay) ||
+        form.monthlyDay < 1 ||
+        form.monthlyDay > 31)
+    ) {
+      showRegistrationValidationError("매월 세차 날짜를 선택해 주세요.");
       return;
     }
     if (!form.startDate) {
@@ -2440,7 +2662,16 @@ export default function Home() {
       managementPeriod,
       washFrequency,
       isRandomSchedule: form.isRandomSchedule,
-      weekdays: form.isRandomSchedule ? [] : form.weekdays,
+      weekdays:
+        form.isRandomSchedule || washFrequency === "monthly"
+          ? []
+          : form.weekdays,
+      monthlyDay:
+        !form.isRandomSchedule &&
+        washFrequency === "monthly" &&
+        typeof form.monthlyDay === "number"
+          ? form.monthlyDay
+          : null,
       startDate: form.startDate,
       service: form.service,
       interiorWashesPerPeriod,
@@ -2496,11 +2727,24 @@ export default function Home() {
     setIsSavingVehicle(true);
     setRegistrationError("");
     try {
+      const vehicleToCreate = pendingVehicleRegistration.vehicle;
+      const initialScheduleThroughDate = vehicleToCreate.isRandomSchedule
+        ? null
+        : getManagementPeriodEndDate(
+            vehicleToCreate,
+            vehicleToCreate.startDate,
+          );
+      if (
+        !vehicleToCreate.isRandomSchedule &&
+        !initialScheduleThroughDate
+      ) {
+        throw new Error("첫 관리 주기 종료일을 계산할 수 없습니다.");
+      }
       const result = await api.createVehicle(
-        pendingVehicleRegistration.vehicle,
+        vehicleToCreate,
       );
       const savedVehicle = {
-        ...pendingVehicleRegistration.vehicle,
+        ...vehicleToCreate,
         billingGroupId: result.billingGroupId,
       };
       setVehicles((current) => [
@@ -2512,6 +2756,18 @@ export default function Home() {
             : vehicle,
         ),
       ]);
+      if (initialScheduleThroughDate) {
+        setVehicleScheduleHorizons((current) => [
+          ...current.filter(
+            (horizon) => horizon.vehicleId !== savedVehicle.id,
+          ),
+          {
+            vehicleId: savedVehicle.id,
+            throughDate: initialScheduleThroughDate,
+            updatedAt: savedVehicle.createdAt,
+          },
+        ]);
+      }
       returnToVehicleList();
       window.scrollTo({ top: 0, behavior: "smooth" });
       setNotice(
@@ -3440,6 +3696,9 @@ export default function Home() {
                           washFrequency: event.target.checked
                             ? ""
                             : current.washFrequency,
+                          monthlyDay: event.target.checked
+                            ? ""
+                            : current.monthlyDay,
                           weekdays: event.target.checked
                             ? []
                             : current.weekdays,
@@ -3505,6 +3764,11 @@ export default function Home() {
                             setForm({
                               ...form,
                               washFrequency: frequency.value,
+                              monthlyDay:
+                                form.monthlyDay ||
+                                (frequency.value === "monthly" && form.startDate
+                                  ? Number(form.startDate.slice(8, 10))
+                                  : ""),
                             })
                           }
                           type="radio"
@@ -3523,26 +3787,66 @@ export default function Home() {
                   </div>
                 </fieldset>
 
-                <fieldset className="weekday-fieldset">
-                  <legend className="field-label">세차 요일 <em>*</em><span className="field-hint">복수 선택 가능</span></legend>
-                  <div className="weekday-options">
-                    {CALENDAR_WEEKDAYS.map((day) => {
-                      const selected = form.weekdays.includes(day.short);
-                      return (
-                        <button
-                          aria-pressed={selected}
-                          className={`weekday-button ${selected ? "weekday-selected" : ""} ${day.short === "일" ? "weekday-sunday" : ""} ${day.short === "금" ? "weekday-friday" : ""} ${day.short === "토" ? "weekday-saturday" : ""}`}
-                          key={day.short}
-                          onClick={() => toggleWeekday(day.short)}
-                          type="button"
-                        >
-                          {day.short}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <span className="field-caption">선택한 요일에 정기 세차 일정이 생성됩니다.</span>
-                </fieldset>
+                {form.washFrequency === "monthly" ? (
+                  <label className="field">
+                    <span className="field-label">매월 세차 날짜 <em>*</em></span>
+                    <select
+                      name="monthlyDay"
+                      required
+                      value={form.monthlyDay}
+                      onChange={(event) => {
+                        const day = Number(event.target.value);
+                        if (!Number.isInteger(day) || day < 1 || day > 31) {
+                          setForm((current) => ({
+                            ...current,
+                            monthlyDay: "",
+                          }));
+                          return;
+                        }
+                        setForm((current) => ({
+                          ...current,
+                          monthlyDay: day,
+                          startDate: current.startDate
+                            ? dateAtDayOfMonth(current.startDate, day)
+                            : current.startDate,
+                        }));
+                      }}
+                    >
+                      <option value="">날짜를 선택해 주세요</option>
+                      {Array.from({ length: 31 }, (_, index) => index + 1).map(
+                        (day) => (
+                          <option key={day} value={day}>
+                            매월 {day}일
+                          </option>
+                        ),
+                      )}
+                    </select>
+                    <span className="field-caption">
+                      해당 날짜가 없는 달은 말일로 적용하고, 금·토요일은 같은 달 안에서 목·일 중 더 가까운 날로 조정합니다.
+                    </span>
+                  </label>
+                ) : (
+                  <fieldset className="weekday-fieldset">
+                    <legend className="field-label">세차 요일 <em>*</em><span className="field-hint">복수 선택 가능</span></legend>
+                    <div className="weekday-options">
+                      {CALENDAR_WEEKDAYS.map((day) => {
+                        const selected = form.weekdays.includes(day.short);
+                        return (
+                          <button
+                            aria-pressed={selected}
+                            className={`weekday-button ${selected ? "weekday-selected" : ""} ${day.short === "일" ? "weekday-sunday" : ""} ${day.short === "금" ? "weekday-friday" : ""} ${day.short === "토" ? "weekday-saturday" : ""}`}
+                            key={day.short}
+                            onClick={() => toggleWeekday(day.short)}
+                            type="button"
+                          >
+                            {day.short}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <span className="field-caption">선택한 요일에 정기 세차 일정이 생성됩니다.</span>
+                  </fieldset>
+                )}
                   </>
                 )}
 
@@ -3552,7 +3856,7 @@ export default function Home() {
                       {form.isRandomSchedule
                         ? "시작일 일정 날짜"
                         : form.washFrequency === "monthly"
-                          ? "월간 기준일"
+                          ? "첫 세차 기준일"
                           : "첫 세차 예정일"} <em>*</em>
                     </span>
                     <input
@@ -3560,7 +3864,32 @@ export default function Home() {
                       required
                       type="date"
                       value={form.startDate}
-                      onChange={(event) => setForm({ ...form, startDate: event.target.value })}
+                      onChange={(event) => {
+                        const selectedDate = event.target.value;
+                        setForm((current) => {
+                          if (
+                            current.washFrequency === "monthly" &&
+                            typeof current.monthlyDay === "number"
+                          ) {
+                            return {
+                              ...current,
+                              startDate: dateAtDayOfMonth(
+                                selectedDate,
+                                current.monthlyDay,
+                              ),
+                            };
+                          }
+                          return {
+                            ...current,
+                            startDate: selectedDate,
+                            monthlyDay:
+                              current.washFrequency === "monthly" &&
+                              selectedDate
+                                ? Number(selectedDate.slice(8, 10))
+                                : current.monthlyDay,
+                          };
+                        });
+                      }}
                     />
                   </label>
                   <label className="field">
@@ -3624,9 +3953,9 @@ export default function Home() {
                 )}
                 {form.washFrequency === "monthly" && !form.isRandomSchedule && (
                   <p className="field-caption schedule-shift-hint">
-                    {adjustMonthlyWashDate(form.startDate) !== form.startDate
-                      ? `선택한 날짜(${form.startDate})가 금·토요일이므로 첫 세차는 ${adjustMonthlyWashDate(form.startDate)}(목요일)에 진행합니다.`
-                      : "매월 선택한 날짜에 세차하며, 해당 날짜가 금·토요일이면 목요일로 당겨 진행합니다."}
+                    {form.monthlyDay && form.startDate
+                      ? `매월 ${form.monthlyDay}일에 세차합니다. 첫 일정은 ${adjustMonthlyWashDate(form.startDate)}입니다.`
+                      : "매월 세차 날짜를 선택해 주세요."}
                   </p>
                 )}
                 {form.service === "inside-out" && (
@@ -3638,7 +3967,9 @@ export default function Home() {
                 )}
                 {form.service === "interior" && (
                   <span className="field-caption service-caption">
-                    내부세차는 선택한 세차 주기와 요일에 맞춰 함께 관리됩니다.
+                    내부세차는 선택한 세차 주기와
+                    {form.washFrequency === "monthly" ? " 날짜" : " 요일"}
+                    에 맞춰 함께 관리됩니다.
                   </span>
                 )}
 
@@ -4135,10 +4466,18 @@ export default function Home() {
                 <div className="preview-detail">
                   <span className="detail-icon"><Icon name="calendar" size={17} /></span>
                   <div>
-                    <small>세차 요일</small>
+                    <small>
+                      {form.washFrequency === "monthly" && !form.isRandomSchedule
+                        ? "매월 세차 날짜"
+                        : "세차 요일"}
+                    </small>
                     <strong>
                       {form.isRandomSchedule
                         ? "건별 일정"
+                        : form.washFrequency === "monthly"
+                          ? typeof form.monthlyDay === "number"
+                            ? `매월 ${form.monthlyDay}일`
+                            : "날짜를 선택해 주세요"
                         : form.weekdays.length
                           ? sortWeekdaysSundayFirst(form.weekdays).map((day) => `${day}요일`).join(", ")
                           : "요일을 선택해 주세요"}
@@ -4164,14 +4503,18 @@ export default function Home() {
                   <span>
                     {form.isRandomSchedule
                       ? "정기 다음 일정"
-                      : "가장 가까운 선택 요일"}
+                      : form.washFrequency === "monthly"
+                        ? "다음 세차일"
+                        : "가장 가까운 선택 요일"}
                   </span>
                   <strong>
                     {form.isRandomSchedule
                       ? "직접 추가"
                       : nextWash
                       ? new Intl.DateTimeFormat("ko-KR", { month: "short", day: "numeric" }).format(nextWash)
-                      : "요일 선택 후 표시"}
+                      : form.washFrequency === "monthly"
+                        ? "날짜 선택 후 표시"
+                        : "요일 선택 후 표시"}
                   </strong>
                 </div>
               </section>
@@ -4778,21 +5121,29 @@ export default function Home() {
                   </div>
                   <p>
                     {backupScheduleConflict.rescheduleConflict
-                      ? "백업 일정으로 덮어쓰면 해당 차량의 현재 세차 일정 기록과 예외도 백업 기준으로 교체됩니다."
-                      : "한쪽에만 표시된 날짜는 겹치는 기간의 실제 일정 차이입니다."}
+                      ? "백업 일정으로 덮어쓰면 해당 차량의 일정 자료를 백업 기준으로 교체합니다. 기존 일정 유지를 선택하면 충돌한 변경 일정만 건너뛰고 나머지 백업을 계속 가져옵니다."
+                      : "한쪽에만 표시된 날짜는 겹치는 기간의 실제 일정 차이입니다. 백업 일정으로 덮어쓰거나, 기존 일정 유지를 선택해 이 차량의 일정 자료는 건너뛰고 나머지 백업을 계속 가져올 수 있습니다."}
                   </p>
-                  <button
-                    className="vehicle-backup-button backup-overwrite-button"
-                    disabled={
-                      isImportingBackup || isOverwritingBackupSchedule
-                    }
-                    onClick={() => void handleOverwriteBackupSchedule()}
-                    type="button"
-                  >
-                    {isOverwritingBackupSchedule
-                      ? "백업 일정 덮어쓰는 중..."
-                      : "백업 일정으로 덮어쓰기"}
-                  </button>
+                  <div className="backup-conflict-actions">
+                    <button
+                      className="vehicle-backup-button backup-overwrite-button"
+                      disabled={isOverwritingBackupSchedule}
+                      onClick={handleOverwriteBackupSchedule}
+                      type="button"
+                    >
+                      {isOverwritingBackupSchedule
+                        ? "백업 일정 덮어쓰는 중..."
+                        : "백업 일정으로 덮어쓰기"}
+                    </button>
+                    <button
+                      className="vehicle-backup-button backup-keep-button"
+                      disabled={isOverwritingBackupSchedule}
+                      onClick={handleKeepCurrentBackupSchedule}
+                      type="button"
+                    >
+                      기존 일정 유지하고 계속 가져오기
+                    </button>
+                  </div>
                 </section>
               )}
               <section className="recent-section backup-data-section">
@@ -5041,11 +5392,16 @@ function VehicleEditSchedulePanel({
 }) {
   const [scheduleAddDate, setScheduleAddDate] = useState("");
   const [scheduleDateRange, setScheduleDateRange] = useState(() =>
-    defaultScheduleDateRange(localDateString(new Date())),
+    defaultVehicleScheduleDateRange(vehicle.startDate),
   );
   const [scheduleDateRangeDraft, setScheduleDateRangeDraft] = useState(() =>
-    defaultScheduleDateRange(localDateString(new Date())),
+    defaultVehicleScheduleDateRange(vehicle.startDate),
   );
+  useEffect(() => {
+    const defaultRange = defaultVehicleScheduleDateRange(vehicle.startDate);
+    setScheduleDateRange(defaultRange);
+    setScheduleDateRangeDraft(defaultRange);
+  }, [vehicle.id, vehicle.startDate]);
   const [visibleScheduleMonth, setVisibleScheduleMonth] = useState(() =>
     localDateString(new Date()).slice(0, 7),
   );
@@ -5074,8 +5430,12 @@ function VehicleEditSchedulePanel({
   const [postponementMemoError, setPostponementMemoError] = useState("");
   const [isSavingPostponementMemo, setIsSavingPostponementMemo] =
     useState(false);
-  const [notice, setNotice] = useState("");
-  const [noticeType, setNoticeType] = useState<"success" | "error">("success");
+  const [managementPeriodErrorReads, setManagementPeriodErrorReads] =
+    useState(loadManagementPeriodErrorReads);
+  const [notice, setNotice] = useState(managementPeriodErrorReads.error);
+  const [noticeType, setNoticeType] = useState<"success" | "error">(
+    managementPeriodErrorReads.error ? "error" : "success",
+  );
   const todayDate = localDateString(new Date());
   const dateRange = scheduleDateRange;
   const isScheduleDateRangeValid =
@@ -5103,6 +5463,35 @@ function VehicleEditSchedulePanel({
   const serviceOverrides = vehicleWashServiceOverrides.filter(
     (item) => item.vehicleId === vehicle.id,
   );
+  const latestScheduleDate = [
+    scheduleThroughDate,
+    ...reschedules.map((item) => item.rescheduledDate),
+    ...additions.map((item) => item.date),
+    ...vehicleWashRecords
+      .filter((item) => item.vehicleId === vehicle.id)
+      .map((item) => item.date),
+    ...vehiclePostponements
+      .filter((item) => item.vehicleId === vehicle.id)
+      .map((item) => item.date),
+    ...vehicleWashMemos
+      .filter((item) => item.vehicleId === vehicle.id)
+      .map((item) => item.date),
+  ].reduce((latest, date) => (date > latest ? date : latest), "");
+  useEffect(() => {
+    if (!latestScheduleDate || latestScheduleDate <= scheduleDateRange.endDate) {
+      return;
+    }
+    setScheduleDateRange((current) =>
+      current.endDate < latestScheduleDate
+        ? { ...current, endDate: latestScheduleDate }
+        : current,
+    );
+    setScheduleDateRangeDraft((current) =>
+      current.endDate < latestScheduleDate
+        ? { ...current, endDate: latestScheduleDate }
+        : current,
+    );
+  }, [latestScheduleDate, scheduleDateRange.endDate]);
   const records = vehicleWashRecords.filter(
     (item) =>
       item.vehicleId === vehicle.id &&
@@ -5279,6 +5668,27 @@ function VehicleEditSchedulePanel({
       }
     }
   }
+  function acknowledgeManagementPeriodError(date: string, message: string) {
+    const key = JSON.stringify([vehicle.id, date, message]);
+    const keys = new Set(managementPeriodErrorReads.keys);
+    keys.add(key);
+    try {
+      window.localStorage.setItem(
+        MANAGEMENT_PERIOD_ERROR_READS_KEY,
+        JSON.stringify([...keys]),
+      );
+    } catch (error) {
+      setNotice(
+        errorMessage(
+          error,
+          "관리 주기 경고 읽음 상태를 저장하지 못했습니다.",
+        ),
+      );
+      setNoticeType("error");
+      return;
+    }
+    setManagementPeriodErrorReads({ keys, error: "" });
+  }
   const scheduleMemoEntry = entries.find(
     (entry) => entry.date === postponementDate,
   );
@@ -5309,7 +5719,7 @@ function VehicleEditSchedulePanel({
     Boolean(scheduleThroughDate);
   const weekdaySummary =
     vehicle.washFrequency === "monthly"
-      ? "매월"
+      ? `매월 ${vehicle.monthlyDay ?? Number(vehicle.startDate.slice(8, 10))}일`
       : vehicle.weekdays.length
         ? sortWeekdaysSundayFirst(vehicle.weekdays).map((day) => `${day}요일`).join(", ")
         : "요일 미설정";
@@ -5831,6 +6241,16 @@ function VehicleEditSchedulePanel({
                   const startsManagementPeriod =
                     index > 0 &&
                     periodEndDate !== previousPeriodEndDate;
+                  const managementPeriodError =
+                    managementPeriodErrors.get(entry.date);
+                  const managementPeriodErrorReadKey =
+                    managementPeriodError === undefined
+                      ? ""
+                      : JSON.stringify([
+                          vehicle.id,
+                          entry.date,
+                          managementPeriodError,
+                        ]);
                   return (
                     <div className="vehicle-edit-schedule-entry-group" key={entry.date}>
                       <div
@@ -5954,10 +6374,27 @@ function VehicleEditSchedulePanel({
                         </button>
                       )}
                       </div>
-                      {managementPeriodErrors.get(entry.date) && (
-                        <p className="vehicle-edit-schedule-period-error" role="alert">
-                          {managementPeriodErrors.get(entry.date)}
-                        </p>
+                      {managementPeriodError &&
+                        !managementPeriodErrorReads.keys.has(
+                          managementPeriodErrorReadKey,
+                        ) && (
+                          <div
+                            className="vehicle-edit-schedule-period-error"
+                            role="alert"
+                          >
+                            <span>{managementPeriodError}</span>
+                            <button
+                              onClick={() =>
+                                acknowledgeManagementPeriodError(
+                                  entry.date,
+                                  managementPeriodError,
+                                )
+                              }
+                              type="button"
+                            >
+                              읽음 확인
+                            </button>
+                          </div>
                       )}
                     </div>
                   );
@@ -6213,7 +6650,7 @@ function VehicleRegistrationSummary({
                 <dd>
                   {vehicle.isRandomSchedule === true
                     ? "랜덤 세차 · 일정 건별 등록"
-                    : `${managementPeriodLabel(vehicle.managementPeriod)} · ${washFrequencyLabel(vehicle.washFrequency)} · ${sortWeekdaysSundayFirst(vehicle.weekdays).join(", ")}`}
+                    : `${managementPeriodLabel(vehicle.managementPeriod)} · ${washFrequencyLabel(vehicle.washFrequency)} · ${vehicle.washFrequency === "monthly" ? `매월 ${vehicle.monthlyDay ?? Number(vehicle.startDate.slice(8, 10))}일` : sortWeekdaysSundayFirst(vehicle.weekdays).join(", ")}`}
                 </dd>
               </div>
               <div>
@@ -7068,10 +7505,11 @@ function ScheduleManagement({
     setIsCalendarMonthPickerOpen(false);
   }
 
-  function selectCalendarDay(day: number) {
-    setSelectedDate(
-      `${visibleCalendarMonth}-${String(day).padStart(2, "0")}`,
-    );
+  function selectCalendarDay(date: string) {
+    setSelectedDate(date);
+    if (date.slice(0, 7) !== visibleCalendarMonth) {
+      setVisibleCalendarMonth(date.slice(0, 7));
+    }
   }
 
   function applyScheduleDateRange(
@@ -7860,29 +8298,26 @@ function ScheduleManagement({
           <div className="schedule-calendar-days">
             {Array.from({ length: calendarCellCount }, (_, index) => {
               const day = index - calendarStartOffset + 1;
-              if (day < 1 || day > calendarMonthDayCount) {
-                return (
-                  <span
-                    aria-hidden="true"
-                    className="schedule-calendar-empty-day"
-                    key={`empty-${index}`}
-                  />
-                );
-              }
-
-              const date = `${visibleCalendarMonth}-${String(day).padStart(2, "0")}`;
-              const isSelected = date === selectedDate;
-              const isToday = date === localDateString(new Date());
+              const date = new Date(
+                calendarMonthYear,
+                calendarMonthIndex,
+                day,
+              );
+              const dateKey = localDateString(date);
+              const isCurrentMonth =
+                dateKey.slice(0, 7) === visibleCalendarMonth;
+              const isSelected = dateKey === selectedDate;
+              const isToday = dateKey === localDateString(new Date());
               return (
                 <button
-                  aria-label={`${calendarMonthYear}년 ${calendarMonthIndex + 1}월 ${day}일`}
+                  aria-label={`${date.getFullYear()}년 ${date.getMonth() + 1}월 ${date.getDate()}일`}
                   aria-pressed={isSelected}
-                  className={`schedule-calendar-day${isSelected ? " schedule-calendar-day-selected" : ""}${isToday ? " schedule-calendar-day-today" : ""}`}
-                  key={date}
-                  onClick={() => selectCalendarDay(day)}
+                  className={`schedule-calendar-day${isSelected ? " schedule-calendar-day-selected" : ""}${isToday ? " schedule-calendar-day-today" : ""}${!isCurrentMonth ? " schedule-calendar-day-outside-month" : ""}`}
+                  key={dateKey}
+                  onClick={() => selectCalendarDay(dateKey)}
                   type="button"
                 >
-                  {day}
+                  {date.getDate()}
                 </button>
               );
             })}
@@ -8158,7 +8593,7 @@ function ScheduleManagement({
                       {scheduleDetailVehicle.isRandomSchedule === true
                         ? ""
                         : scheduleDetailVehicle.washFrequency === "monthly"
-                        ? " · 매월"
+                      ? ` · 매월 ${scheduleDetailVehicle.monthlyDay ?? Number(scheduleDetailVehicle.startDate.slice(8, 10))}일`
                         : scheduleDetailVehicle.weekdays.length
                           ? ` · ${sortWeekdaysSundayFirst(scheduleDetailVehicle.weekdays).join(", ")}요일`
                           : ""}

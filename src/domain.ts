@@ -127,6 +127,7 @@ export type Vehicle = {
   washFrequency: WashFrequency;
   isRandomSchedule?: boolean;
   weekdays: string[];
+  monthlyDay?: number | null;
   startDate: string;
   service: Service;
   interiorWashesPerPeriod: InteriorWashesPerPeriod | null;
@@ -254,9 +255,30 @@ export function adjustMonthlyWashDate(dateKey: string): string {
   ) {
     return dateKey;
   }
-  if (date.getUTCDay() === 5) date.setUTCDate(date.getUTCDate() - 1);
-  if (date.getUTCDay() === 6) date.setUTCDate(date.getUTCDate() - 2);
-  return date.toISOString().slice(0, 10);
+  const weekday = date.getUTCDay();
+  if (weekday !== 5 && weekday !== 6) return dateKey;
+
+  const offsets = weekday === 5 ? [-1, 2] : [-2, 1];
+  const month = dateKey.slice(0, 7);
+  const candidates = offsets
+    .map((offset) => {
+      const candidate = new Date(date);
+      candidate.setUTCDate(candidate.getUTCDate() + offset);
+      return {
+        date: candidate.toISOString().slice(0, 10),
+        distance: Math.abs(offset),
+      };
+    })
+    .filter((candidate) => candidate.date.startsWith(month))
+    .sort((a, b) => a.distance - b.distance);
+  return candidates[0]?.date ?? dateKey;
+}
+
+function monthlyNominalDate(year: number, month: number, day: number) {
+  const lastDayOfMonth = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(year, month, Math.min(day, lastDayOfMonth)))
+    .toISOString()
+    .slice(0, 10);
 }
 
 export function isVehicleScheduledOnDate(
@@ -268,6 +290,7 @@ export function isVehicleScheduledOnDate(
     | "washFrequency"
     | "isRandomSchedule"
     | "weekdays"
+    | "monthlyDay"
   >,
   dateKey: string,
   reschedules: VehicleWashReschedule[] = [],
@@ -339,25 +362,29 @@ export function isVehicleScheduledOnDate(
   }
 
   if (vehicle.washFrequency === "monthly") {
-    const firstOccurrence = adjustMonthlyWashDate(vehicle.startDate);
+    const monthlyDay = vehicle.monthlyDay ?? startDate.getUTCDate();
+    if (!Number.isInteger(monthlyDay) || monthlyDay < 1 || monthlyDay > 31) {
+      return false;
+    }
+    const firstOccurrence = adjustMonthlyWashDate(
+      monthlyNominalDate(
+        startDate.getUTCFullYear(),
+        startDate.getUTCMonth(),
+        monthlyDay,
+      ),
+    );
     if (dateKey < firstOccurrence) return false;
     if (dateKey === firstOccurrence) return true;
 
-    for (const monthOffset of [0, 1]) {
-      const year = date.getUTCFullYear();
-      const month = date.getUTCMonth() + monthOffset;
-      const lastDayOfMonth = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
-      const day = Math.min(startDate.getUTCDate(), lastDayOfMonth);
-      const nominalDate = new Date(Date.UTC(year, month, day))
-        .toISOString()
-        .slice(0, 10);
-      if (adjustMonthlyWashDate(nominalDate) === dateKey) return true;
-    }
-    return false;
+    const nominalDate = monthlyNominalDate(
+      date.getUTCFullYear(),
+      date.getUTCMonth(),
+      monthlyDay,
+    );
+    return adjustMonthlyWashDate(nominalDate) === dateKey;
   }
 
   if (dateKey < vehicle.startDate) return false;
-  if (dateKey === vehicle.startDate) return true;
 
   if (!vehicle.weekdays.includes(WEEKDAY_NAMES[date.getUTCDay()])) {
     return false;
@@ -384,6 +411,7 @@ export function getFollowingVehicleWashScheduleDates(
     | "washFrequency"
     | "isRandomSchedule"
     | "weekdays"
+    | "monthlyDay"
   >,
   afterDate: string,
   count: number,
@@ -557,36 +585,77 @@ export function getVehicleWashServiceOnDate(
   const period = getManagementPeriodBounds(vehicle, dateKey);
   if (!period) return "standard";
 
-  const scheduledDates: string[] = [];
-  for (
-    let timestamp = period.start;
-    timestamp < period.end;
-    timestamp += DAY_MILLISECONDS
-  ) {
-    const scheduledDate = new Date(timestamp).toISOString().slice(0, 10);
-    if (
-      isVehicleScheduledOnDate(
-        vehicle,
-        scheduledDate,
-        reschedules,
-        scheduleThroughDate,
-        cancellations,
-        additions,
-      )
+  const getScheduledDates = (bounds: { start: number; end: number }) => {
+    const dates: string[] = [];
+    for (
+      let timestamp = bounds.start;
+      timestamp < bounds.end;
+      timestamp += DAY_MILLISECONDS
     ) {
-      scheduledDates.push(scheduledDate);
+      const scheduledDate = new Date(timestamp).toISOString().slice(0, 10);
+      if (
+        isVehicleScheduledOnDate(
+          vehicle,
+          scheduledDate,
+          reschedules,
+          scheduleThroughDate,
+          cancellations,
+          additions,
+        )
+      ) {
+        dates.push(scheduledDate);
+      }
     }
-  }
+    return dates;
+  };
+  const scheduledDates = getScheduledDates(period);
 
   const visitIndex = scheduledDates.indexOf(dateKey);
   if (visitIndex < 0) return "standard";
-  if (vehicle.interiorWashesPerPeriod === 1 || scheduledDates.length === 1) {
-    return visitIndex === 0 ? "inside-out" : "standard";
-  }
+  const defaultInteriorVisitIndexes = (visitCount: number) => {
+    if (visitCount === 0) return [];
+    if (vehicle.interiorWashesPerPeriod === 1 || visitCount === 1) {
+      return [0];
+    }
+    return [0, Math.floor(visitCount / 2)];
+  };
 
-  return visitIndex === 0 || visitIndex === Math.floor(scheduledDates.length / 2)
-    ? "inside-out"
-    : "standard";
+  const previousPeriodDate = new Date(
+    period.start - DAY_MILLISECONDS,
+  )
+    .toISOString()
+    .slice(0, 10);
+  const previousPeriod = getManagementPeriodBounds(vehicle, previousPeriodDate);
+  const previousScheduledDates = previousPeriod
+    ? getScheduledDates(previousPeriod)
+    : [];
+  const previousInteriorVisitIndexes = new Set(
+    defaultInteriorVisitIndexes(previousScheduledDates.length),
+  );
+  previousScheduledDates.forEach((date, index) => {
+    const override = serviceOverrides.find(
+      (item) => item.vehicleId === vehicle.id && item.date === date,
+    );
+    if (!override) return;
+    previousInteriorVisitIndexes.delete(index);
+    if (override.service === "inside-out" || override.service === "interior") {
+      previousInteriorVisitIndexes.add(index);
+    }
+  });
+
+  const interiorVisitIndexes = [...previousInteriorVisitIndexes]
+    .sort((left, right) => left - right)
+    .slice(0, vehicle.interiorWashesPerPeriod);
+  for (const index of defaultInteriorVisitIndexes(scheduledDates.length)) {
+    if (interiorVisitIndexes.length >= vehicle.interiorWashesPerPeriod) break;
+    if (!interiorVisitIndexes.includes(index)) interiorVisitIndexes.push(index);
+  }
+  const matchedVisitIndexes = new Set(
+    interiorVisitIndexes.map((index) =>
+      Math.min(index, scheduledDates.length - 1),
+    ),
+  );
+  return matchedVisitIndexes.has(visitIndex) ? "inside-out" : "standard";
 }
 
 export function isInteriorWashScheduledOnDate(

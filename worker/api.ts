@@ -78,6 +78,7 @@ type VehicleRow = {
   wash_frequency: WashFrequency;
   is_random_schedule: number;
   weekdays_json: string;
+  monthly_day: number | null;
   start_date: string;
   service: Service;
   interior_washes_per_period: InteriorWashesPerPeriod | null;
@@ -346,6 +347,14 @@ function parseVehicle(value: unknown): Vehicle {
     : Number.NaN;
   const weekdays = value.weekdays;
   const isRandomSchedule = value.isRandomSchedule === true;
+  const monthlyDay =
+    value.washFrequency === "monthly"
+      ? value.monthlyDay === undefined || value.monthlyDay === null
+        ? typeof value.startDate === "string"
+          ? Number(value.startDate.slice(8, 10))
+          : Number.NaN
+        : value.monthlyDay
+      : null;
   const interiorWashesPerPeriod = parseInteriorWashesPerPeriod(
     value.interiorWashesPerPeriod,
     value.service,
@@ -390,7 +399,9 @@ function parseVehicle(value: unknown): Vehicle {
     buildingNumber < apartment.firstBuilding ||
     buildingNumber > apartment.lastBuilding ||
     !Array.isArray(weekdays) ||
-    (!isRandomSchedule && weekdays.length === 0) ||
+    (!isRandomSchedule &&
+      value.washFrequency !== "monthly" &&
+      weekdays.length === 0) ||
     (isRandomSchedule && weekdays.length > 0) ||
     !weekdays.every(
       (weekday): weekday is string =>
@@ -398,6 +409,12 @@ function parseVehicle(value: unknown): Vehicle {
     ) ||
     !isManagementPeriod(value.managementPeriod) ||
     !isWashFrequency(value.washFrequency) ||
+    (!isRandomSchedule &&
+      value.washFrequency === "monthly" &&
+      (!Number.isInteger(monthlyDay) ||
+        typeof monthlyDay !== "number" ||
+        monthlyDay < 1 ||
+        monthlyDay > 31)) ||
     !isService(value.service) ||
     (value.isRandomSchedule !== undefined &&
       typeof value.isRandomSchedule !== "boolean") ||
@@ -497,6 +514,10 @@ function parseVehicle(value: unknown): Vehicle {
     washFrequency: value.washFrequency,
     isRandomSchedule,
     weekdays,
+    monthlyDay:
+      typeof monthlyDay === "number" && Number.isInteger(monthlyDay)
+        ? monthlyDay
+        : null,
     startDate: value.startDate,
     service: value.service,
     interiorWashesPerPeriod,
@@ -655,7 +676,7 @@ async function readState(database: D1Database): Promise<AppState> {
     await Promise.all([
     database
       .prepare(
-        "SELECT id, is_active, billing_group_id, payer_vehicle_id, apartment_name, owner_phone, payer_phone, payer_names_json, apartment_building, parking_floor, plate, model, vehicle_size, color, external_cost, interior_cost, discount_cost, vat_applicable, payment_method, billing_timing, tax_invoice_required, business_registration_number, tax_invoice_email, management_period, wash_frequency, is_random_schedule, weekdays_json, start_date, service, interior_washes_per_period, note, created_at FROM vehicles ORDER BY created_at DESC",
+        "SELECT id, is_active, billing_group_id, payer_vehicle_id, apartment_name, owner_phone, payer_phone, payer_names_json, apartment_building, parking_floor, plate, model, vehicle_size, color, external_cost, interior_cost, discount_cost, vat_applicable, payment_method, billing_timing, tax_invoice_required, business_registration_number, tax_invoice_email, management_period, wash_frequency, is_random_schedule, weekdays_json, monthly_day, start_date, service, interior_washes_per_period, note, created_at FROM vehicles ORDER BY created_at DESC",
       )
       .all<VehicleRow>(),
     database
@@ -743,6 +764,7 @@ async function readState(database: D1Database): Promise<AppState> {
     washFrequency: row.wash_frequency,
     isRandomSchedule: row.is_random_schedule === 1,
     weekdays: parseJsonArray(row.weekdays_json, isString),
+    monthlyDay: row.monthly_day,
     startDate: row.start_date,
     service: row.service,
     interiorWashesPerPeriod: row.interior_washes_per_period,
@@ -916,7 +938,7 @@ async function handleApiRequest(
       ) =>
         database
           .prepare(
-            "INSERT INTO vehicles (id, is_active, billing_group_id, payer_vehicle_id, apartment_name, owner_phone, payer_phone, payer_names_json, apartment_building, parking_floor, plate, model, vehicle_size, color, external_cost, interior_cost, discount_cost, vat_applicable, payment_method, billing_timing, tax_invoice_required, business_registration_number, tax_invoice_email, management_period, wash_frequency, is_random_schedule, weekdays_json, start_date, service, interior_washes_per_period, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO vehicles (id, is_active, billing_group_id, payer_vehicle_id, apartment_name, owner_phone, payer_phone, payer_names_json, apartment_building, parking_floor, plate, model, vehicle_size, color, external_cost, interior_cost, discount_cost, vat_applicable, payment_method, billing_timing, tax_invoice_required, business_registration_number, tax_invoice_email, management_period, wash_frequency, is_random_schedule, weekdays_json, monthly_day, start_date, service, interior_washes_per_period, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
           )
           .bind(
             vehicle.id,
@@ -946,6 +968,7 @@ async function handleApiRequest(
             vehicle.washFrequency,
             vehicle.isRandomSchedule ? 1 : 0,
             JSON.stringify(vehicle.weekdays),
+            vehicle.monthlyDay,
             vehicle.startDate,
             vehicle.service,
             vehicle.interiorWashesPerPeriod,
@@ -1216,7 +1239,7 @@ async function handleApiRequest(
           : currentVehicle.billing_group_id;
       const updateVehicleStatement = database
         .prepare(
-          "UPDATE vehicles SET is_active = ?, billing_group_id = ?, payer_vehicle_id = ?, apartment_name = ?, owner_phone = ?, payer_phone = ?, payer_names_json = ?, apartment_building = ?, parking_floor = ?, plate = ?, model = ?, vehicle_size = ?, color = ?, external_cost = ?, interior_cost = ?, discount_cost = ?, vat_applicable = ?, payment_method = ?, billing_timing = ?, tax_invoice_required = ?, business_registration_number = ?, tax_invoice_email = ?, management_period = ?, wash_frequency = ?, is_random_schedule = ?, weekdays_json = ?, start_date = ?, service = ?, interior_washes_per_period = ?, note = ? WHERE id = ?",
+          "UPDATE vehicles SET is_active = ?, billing_group_id = ?, payer_vehicle_id = ?, apartment_name = ?, owner_phone = ?, payer_phone = ?, payer_names_json = ?, apartment_building = ?, parking_floor = ?, plate = ?, model = ?, vehicle_size = ?, color = ?, external_cost = ?, interior_cost = ?, discount_cost = ?, vat_applicable = ?, payment_method = ?, billing_timing = ?, tax_invoice_required = ?, business_registration_number = ?, tax_invoice_email = ?, management_period = ?, wash_frequency = ?, is_random_schedule = ?, weekdays_json = ?, monthly_day = ?, start_date = ?, service = ?, interior_washes_per_period = ?, note = ? WHERE id = ?",
         )
         .bind(
           body.isActive ? 1 : 0,
@@ -1245,6 +1268,7 @@ async function handleApiRequest(
           vehicle.washFrequency,
           vehicle.isRandomSchedule ? 1 : 0,
           JSON.stringify(vehicle.weekdays),
+          vehicle.monthlyDay,
           vehicle.startDate,
           vehicle.service,
           vehicle.interiorWashesPerPeriod,
@@ -1892,7 +1916,7 @@ async function handleApiRequest(
       const statements = [
         database
           .prepare(
-            "UPDATE vehicles SET is_active = ?, management_period = ?, wash_frequency = ?, is_random_schedule = ?, weekdays_json = ?, start_date = ?, service = ?, interior_washes_per_period = ? WHERE id = ?",
+            "UPDATE vehicles SET is_active = ?, management_period = ?, wash_frequency = ?, is_random_schedule = ?, weekdays_json = ?, monthly_day = ?, start_date = ?, service = ?, interior_washes_per_period = ? WHERE id = ?",
           )
           .bind(
             vehicle.isActive ? 1 : 0,
@@ -1900,6 +1924,7 @@ async function handleApiRequest(
             vehicle.washFrequency,
             vehicle.isRandomSchedule ? 1 : 0,
             JSON.stringify(vehicle.weekdays),
+            vehicle.monthlyDay,
             vehicle.startDate,
             vehicle.service,
             vehicle.interiorWashesPerPeriod,
@@ -2002,7 +2027,7 @@ async function handleApiRequest(
 
       const vehicle = await database
         .prepare(
-          "SELECT id, is_active, wash_frequency, is_random_schedule, start_date, weekdays_json FROM vehicles WHERE id = ?",
+          "SELECT id, is_active, wash_frequency, is_random_schedule, start_date, weekdays_json, monthly_day FROM vehicles WHERE id = ?",
         )
         .bind(body.vehicleId)
         .first<{
@@ -2012,6 +2037,7 @@ async function handleApiRequest(
           is_random_schedule: number;
           start_date: string;
           weekdays_json: string;
+          monthly_day: number | null;
         }>();
       if (!vehicle) {
         throw new ApiError(404, "차량을 찾을 수 없습니다.");
@@ -2039,6 +2065,7 @@ async function handleApiRequest(
         washFrequency: vehicle.wash_frequency,
         isRandomSchedule: vehicle.is_random_schedule === 1,
         weekdays: parseJsonArray(vehicle.weekdays_json, isString),
+        monthlyDay: vehicle.monthly_day,
       };
       const [rescheduleRows, cancellationRows, additionRows] =
         await Promise.all([
@@ -2249,7 +2276,7 @@ async function handleApiRequest(
 
       const vehicleRow = await database
         .prepare(
-          "SELECT id, plate, apartment_name, is_active, is_random_schedule, start_date, wash_frequency, weekdays_json FROM vehicles WHERE id = ?",
+          "SELECT id, plate, apartment_name, is_active, is_random_schedule, start_date, wash_frequency, weekdays_json, monthly_day FROM vehicles WHERE id = ?",
         )
         .bind(body.vehicleId)
         .first<{
@@ -2261,6 +2288,7 @@ async function handleApiRequest(
           start_date: string;
           wash_frequency: WashFrequency;
           weekdays_json: string;
+          monthly_day: number | null;
         }>();
       if (!vehicleRow) {
         throw new ApiError(404, "차량을 찾을 수 없습니다.");
@@ -2284,6 +2312,7 @@ async function handleApiRequest(
         washFrequency: vehicleRow.wash_frequency,
         isRandomSchedule: vehicleRow.is_random_schedule === 1,
         weekdays: parseJsonArray(vehicleRow.weekdays_json, isString),
+        monthlyDay: vehicleRow.monthly_day,
       };
       const rescheduleRows = await database
         .prepare(
@@ -2323,28 +2352,20 @@ async function handleApiRequest(
           createdAt: row.created_at,
         }),
       );
-      const isAddition = additions.some(
-        (addition) => addition.date === body.scheduledDate,
-      );
       const currentDate =
         reschedules.find(
           (reschedule) => reschedule.scheduledDate === body.scheduledDate,
         )?.rescheduledDate ?? body.scheduledDate;
-      const isBeyondScheduleHorizon =
-        !isAddition &&
-        scheduleHorizon !== null &&
-        body.scheduledDate > scheduleHorizon.through_date;
       const hasActiveSchedule = isVehicleScheduledOnDate(
         scheduleVehicle,
         currentDate,
         reschedules,
-        scheduleHorizon?.through_date,
+        undefined,
         cancellations,
         additions,
       );
       if (
         !scheduleVehicle.isActive ||
-        isBeyondScheduleHorizon ||
         (!restoreFromBackup && !hasActiveSchedule)
       ) {
         const formattedPlate = vehicleRow.plate.replace(
@@ -2353,9 +2374,7 @@ async function handleApiRequest(
         );
         const reason = !scheduleVehicle.isActive
           ? "차량이 비활성 상태입니다."
-          : isBeyondScheduleHorizon
-            ? `원래 일정이 관리 범위 종료일 ${scheduleHorizon?.through_date} 이후입니다.`
-            : "현재 일정 날짜에 활성 세차 일정이 없습니다. 이미 취소되었거나 다른 일정으로 이동되었는지 확인해 주세요.";
+          : "현재 일정 날짜에 활성 세차 일정이 없습니다. 이미 취소되었거나 다른 일정으로 이동되었는지 확인해 주세요.";
         throw new ApiError(
           400,
           `일정을 삭제할 수 없습니다. 아파트: ${vehicleRow.apartment_name}, 차량번호: ${formattedPlate}, 원래 일정: ${body.scheduledDate}, 현재 일정: ${currentDate}. 사유: ${reason}`,
@@ -2431,7 +2450,7 @@ async function handleApiRequest(
 
       const vehicleRow = await database
         .prepare(
-          "SELECT id, is_active, is_random_schedule, start_date, wash_frequency, weekdays_json FROM vehicles WHERE id = ?",
+          "SELECT id, is_active, is_random_schedule, start_date, wash_frequency, weekdays_json, monthly_day FROM vehicles WHERE id = ?",
         )
         .bind(body.vehicleId)
         .first<{
@@ -2441,6 +2460,7 @@ async function handleApiRequest(
           start_date: string;
           wash_frequency: WashFrequency;
           weekdays_json: string;
+          monthly_day: number | null;
         }>();
       if (!vehicleRow) {
         throw new ApiError(404, "차량을 찾을 수 없습니다.");
@@ -2469,6 +2489,7 @@ async function handleApiRequest(
         washFrequency: vehicleRow.wash_frequency,
         isRandomSchedule: vehicleRow.is_random_schedule === 1,
         weekdays: parseJsonArray(vehicleRow.weekdays_json, isString),
+        monthlyDay: vehicleRow.monthly_day,
       };
       const [
         rescheduleRows,
@@ -2556,7 +2577,7 @@ async function handleApiRequest(
           scheduleVehicle,
           currentDate,
           reschedules,
-          scheduleHorizon?.through_date,
+          undefined,
           cancellations,
           additions,
         )
@@ -2582,7 +2603,7 @@ async function handleApiRequest(
           scheduleVehicle,
           date,
           [],
-          scheduleHorizon?.through_date,
+          undefined,
           cancellations,
         );
       const futureRootDates = new Set<string>();
@@ -2596,14 +2617,13 @@ async function handleApiRequest(
             futureRootDates.add(reschedule.scheduledDate);
           }
         }
-        if (scheduleHorizon) {
-          for (
-            let date = addUtcDays(body.scheduledDate, 1);
-            date <= scheduleHorizon.through_date;
-            date = addUtcDays(date, 1)
-          ) {
-            if (isRecurringRoot(date)) futureRootDates.add(date);
-          }
+        const futureRootsThroughDate = scheduleHorizon?.through_date;
+        for (
+          let date = addUtcDays(body.scheduledDate, 1);
+          futureRootsThroughDate && date <= futureRootsThroughDate;
+          date = addUtcDays(date, 1)
+        ) {
+          if (isRecurringRoot(date)) futureRootDates.add(date);
         }
       }
       const futureOccurrences = [...futureRootDates]
@@ -2614,7 +2634,7 @@ async function handleApiRequest(
               (item) => item.scheduledDate === scheduledDate,
             )?.rescheduledDate ?? scheduledDate,
         }))
-        .filter((item) => item.rescheduledDate > currentDate)
+        .filter((item) => item.rescheduledDate >= currentDate)
         .sort((left, right) =>
           left.rescheduledDate.localeCompare(right.rescheduledDate),
         );
@@ -2628,14 +2648,22 @@ async function handleApiRequest(
           )
           .map((addition) => addition.date),
       ].sort()[0];
-      const minimumGapDays =
-        scheduleVehicle.washFrequency === "biweekly" ? 14 : 2;
+      const nextGapDays = nextScheduledDate
+        ? daysBetweenDates(nextScheduledDate, body.rescheduledDate)
+        : null;
+      const isBiweekly = scheduleVehicle.washFrequency === "biweekly";
+      const rescheduledDateConflictsWithFutureOccurrence =
+        futureOccurrences.some(
+          (item) => item.rescheduledDate === body.rescheduledDate,
+        );
       const shouldCascade =
         body.rescheduledDate > currentDate &&
         futureOccurrences.length > 0 &&
-        (!nextScheduledDate ||
-          daysBetweenDates(nextScheduledDate, body.rescheduledDate) <
-            minimumGapDays);
+        (rescheduledDateConflictsWithFutureOccurrence ||
+          (isBiweekly
+            ? nextGapDays !== null &&
+              (nextGapDays <= 0 || (nextGapDays >= 6 && nextGapDays <= 8))
+            : nextGapDays === null || nextGapDays < 2));
 
       const moves: {
         scheduledDate: string;
@@ -2682,12 +2710,20 @@ async function handleApiRequest(
         ]) {
           if (!sourceDates.has(row.date)) excludedDates.add(row.date);
         }
-        const followingDates = getFollowingVehicleWashScheduleDates(
-          scheduleVehicle,
-          body.rescheduledDate,
-          futureOccurrences.length,
-          excludedDates,
-        );
+        const followingDates =
+          isBiweekly &&
+          nextGapDays !== null &&
+          nextGapDays >= 6 &&
+          nextGapDays <= 8
+            ? futureOccurrences.map((item) =>
+                addUtcDays(item.rescheduledDate, 7),
+              )
+            : getFollowingVehicleWashScheduleDates(
+                scheduleVehicle,
+                body.rescheduledDate,
+                futureOccurrences.length,
+                excludedDates,
+              );
         if (followingDates.length !== futureOccurrences.length) {
           throw new ApiError(
             409,
@@ -2755,47 +2791,55 @@ async function handleApiRequest(
       }
 
       const updatedAt = new Date().toISOString();
-      const statements = [...allSourceDates].flatMap((date) => [
-        database
-          .prepare(
-            "DELETE FROM vehicle_wash_records WHERE vehicle_id = ? AND date = ?",
-          )
-          .bind(body.vehicleId, date),
-        database
-          .prepare(
-            "DELETE FROM vehicle_wash_postponements WHERE vehicle_id = ? AND date = ?",
-          )
-          .bind(body.vehicleId, date),
-        database
-          .prepare(
-            "DELETE FROM vehicle_wash_memos WHERE vehicle_id = ? AND date = ?",
-          )
-          .bind(body.vehicleId, date),
-        database
-          .prepare(
-            "DELETE FROM vehicle_wash_service_overrides WHERE vehicle_id = ? AND date = ?",
-          )
-          .bind(body.vehicleId, date),
-      ]);
+      const movingRescheduleRoots = new Set(
+        moves.map((move) => move.scheduledDate),
+      );
+      const statements = [
+        ...[...movingRescheduleRoots].map((date) =>
+          database
+            .prepare(
+              "DELETE FROM vehicle_wash_reschedules WHERE vehicle_id = ? AND scheduled_date = ?",
+            )
+            .bind(body.vehicleId, date),
+        ),
+        ...[...allSourceDates].flatMap((date) => [
+          database
+            .prepare(
+              "DELETE FROM vehicle_wash_records WHERE vehicle_id = ? AND date = ?",
+            )
+            .bind(body.vehicleId, date),
+          database
+            .prepare(
+              "DELETE FROM vehicle_wash_postponements WHERE vehicle_id = ? AND date = ?",
+            )
+            .bind(body.vehicleId, date),
+          database
+            .prepare(
+              "DELETE FROM vehicle_wash_memos WHERE vehicle_id = ? AND date = ?",
+            )
+            .bind(body.vehicleId, date),
+          database
+            .prepare(
+              "DELETE FROM vehicle_wash_service_overrides WHERE vehicle_id = ? AND date = ?",
+            )
+            .bind(body.vehicleId, date),
+        ]),
+      ];
       for (const move of moves) {
-        statements.push(
-          move.scheduledDate === move.rescheduledDate
-            ? database
-                .prepare(
-                  "DELETE FROM vehicle_wash_reschedules WHERE vehicle_id = ? AND scheduled_date = ?",
-                )
-                .bind(body.vehicleId, move.scheduledDate)
-            : database
-                .prepare(
-                  "INSERT INTO vehicle_wash_reschedules (vehicle_id, scheduled_date, rescheduled_date, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(vehicle_id, scheduled_date) DO UPDATE SET rescheduled_date = excluded.rescheduled_date, updated_at = excluded.updated_at",
-                )
-                .bind(
-                  body.vehicleId,
-                  move.scheduledDate,
-                  move.rescheduledDate,
-                  updatedAt,
-                ),
-        );
+        if (move.scheduledDate !== move.rescheduledDate) {
+          statements.push(
+            database
+              .prepare(
+                "INSERT INTO vehicle_wash_reschedules (vehicle_id, scheduled_date, rescheduled_date, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(vehicle_id, scheduled_date) DO UPDATE SET rescheduled_date = excluded.rescheduled_date, updated_at = excluded.updated_at",
+              )
+              .bind(
+                body.vehicleId,
+                move.scheduledDate,
+                move.rescheduledDate,
+                updatedAt,
+              ),
+          );
+        }
         const sourceDates = new Set([move.scheduledDate, move.previousDate]);
         if (!move.isCurrent || status === null) {
           const completedRecord = recordRows.results.find((row) =>
@@ -2985,7 +3029,7 @@ async function handleApiRequest(
 
       const vehicleRow = await database
         .prepare(
-          "SELECT id, plate, apartment_name, is_active, is_random_schedule, start_date, wash_frequency, weekdays_json FROM vehicles WHERE id = ?",
+          "SELECT id, plate, apartment_name, is_active, is_random_schedule, start_date, wash_frequency, weekdays_json, monthly_day FROM vehicles WHERE id = ?",
         )
         .bind(body.vehicleId)
         .first<{
@@ -2997,6 +3041,7 @@ async function handleApiRequest(
           start_date: string;
           wash_frequency: WashFrequency;
           weekdays_json: string;
+          monthly_day: number | null;
         }>();
       if (!vehicleRow) {
         throw new ApiError(404, "차량을 찾을 수 없습니다.");
@@ -3030,6 +3075,7 @@ async function handleApiRequest(
         washFrequency: vehicleRow.wash_frequency,
         isRandomSchedule: vehicleRow.is_random_schedule === 1,
         weekdays: parseJsonArray(vehicleRow.weekdays_json, isString),
+        monthlyDay: vehicleRow.monthly_day,
       };
       const rescheduleRows = await database
         .prepare(
@@ -3083,7 +3129,7 @@ async function handleApiRequest(
           scheduleVehicle,
           body.scheduledDate,
           [],
-          scheduleHorizon?.through_date,
+          undefined,
           cancellations,
           additions,
         );
@@ -3116,7 +3162,7 @@ async function handleApiRequest(
           scheduleVehicle,
           body.rescheduledDate,
           otherReschedules,
-          scheduleHorizon?.through_date,
+          undefined,
           cancellations,
           additions,
         );
